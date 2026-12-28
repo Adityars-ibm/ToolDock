@@ -556,6 +556,66 @@ public struct DiscoveredPodmanContainer: Codable, Sendable, Equatable, Identifia
     }
 }
 
+public struct ContainerPortMapping: Codable, Sendable, Equatable {
+    public var containerPort: String
+    public var proto: String
+    public var hostIp: String?
+    public var hostPort: String?
+
+    public init(
+        containerPort: String,
+        proto: String,
+        hostIp: String? = nil,
+        hostPort: String? = nil
+    ) {
+        self.containerPort = containerPort
+        self.proto = proto
+        self.hostIp = hostIp
+        self.hostPort = hostPort
+    }
+}
+
+public struct ContainerMount: Codable, Sendable, Equatable {
+    public var type: String
+    public var source: String
+    public var destination: String
+    public var rw: Bool
+
+    public init(
+        type: String,
+        source: String,
+        destination: String,
+        rw: Bool
+    ) {
+        self.type = type
+        self.source = source
+        self.destination = destination
+        self.rw = rw
+    }
+}
+
+public struct ContainerInspectInfo: Codable, Sendable, Equatable {
+    public var containerId: String
+    public var image: String
+    public var state: String
+    public var ports: [ContainerPortMapping]
+    public var mounts: [ContainerMount]
+
+    public init(
+        containerId: String,
+        image: String,
+        state: String,
+        ports: [ContainerPortMapping] = [],
+        mounts: [ContainerMount] = []
+    ) {
+        self.containerId = containerId
+        self.image = image
+        self.state = state
+        self.ports = ports
+        self.mounts = mounts
+    }
+}
+
 // MARK: - Widget Snapshot Models
 
 public struct WidgetServiceEntry: Codable, Sendable, Equatable, Identifiable {

@@ -12,9 +12,25 @@ private actor StubPodmanAdapter: PodmanAdapterProtocol {
     func discoverContainers() async throws -> DiscoverPodmanContainersResponse {
         DiscoverPodmanContainersResponse(machineRunning: true, containers: [])
     }
+    func inspectContainer(service: ServiceDefinition) async throws -> ContainerInspectResponse {
+        ContainerInspectResponse(
+            machineRunning: true,
+            inspect: ContainerInspectInfo(
+                containerId: "0123456789abcdef",
+                image: "postgres:16",
+                state: "running",
+                ports: [ContainerPortMapping(containerPort: "5432", proto: "tcp", hostIp: "127.0.0.1", hostPort: "5432")],
+                mounts: [ContainerMount(type: "volume", source: "/data", destination: "/var/lib/postgresql/data", rw: true)]
+            )
+        )
+    }
     func startMachine() async throws -> PodmanMachineState {
         try? await Task.sleep(nanoseconds: 50_000_000)
         return .running
+    }
+    func stopMachine() async throws -> PodmanMachineState {
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        return .stopped
     }
     func reconcile(services: [ServiceDefinition]) async -> [ServiceState] {
         services.map { .stopped(serviceId: $0.id) }
@@ -361,5 +377,39 @@ struct IPCServerTests {
         }
         #expect(sawAccepted)
         #expect(sawProgress)
+    }
+
+    @Test("Routes inspect_container and stop_podman_machine round-trips")
+    func inspectContainerAndStopMachineRPCs() async throws {
+        let dir = try makeShortSocketDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let podmanSvc = ServiceDefinition(
+            id: "pg",
+            name: "PG",
+            type: .podman,
+            spec: .podman(PodmanSpec(containerName: "pg"))
+        )
+        let (server, _, _, _) = try await makeServer(socketDir: dir, services: [podmanSvc])
+        try server.start()
+        defer { server.stop() }
+
+        let client = IPCSocketClient(socketPath: dir.appendingPathComponent("td.sock").path)
+
+        let inspectResp: ContainerInspectResponse = try await client.sendRequest(
+            name: .inspectContainer,
+            payload: ServiceIDRequest(serviceId: "pg")
+        )
+        #expect(inspectResp.machineRunning == true)
+        #expect(inspectResp.inspect?.containerId == "0123456789abcdef")
+        #expect(inspectResp.inspect?.image == "postgres:16")
+        #expect(inspectResp.inspect?.ports.first?.hostPort == "5432")
+        #expect(inspectResp.inspect?.mounts.first?.destination == "/var/lib/postgresql/data")
+
+        let stopVM: StartPodmanMachineResponse = try await client.sendRequest(name: .stopPodmanMachine)
+        #expect(stopVM.state == .stopping)
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        let refreshed: ListServicesResponse = try await client.sendRequest(name: .listServices)
+        #expect(refreshed.podmanMachineState == .stopped)
     }
 }

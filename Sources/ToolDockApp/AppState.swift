@@ -4,6 +4,11 @@ import SwiftUI
 import ToolDockCore
 import WidgetKit
 
+struct IdentifiedLogLine: Identifiable, Sendable, Equatable {
+    let id: Int
+    let entry: LogEntry
+}
+
 enum ServiceFilterMode: String, CaseIterable, Identifiable {
     case all = "All"
     case running = "Running"
@@ -29,20 +34,27 @@ final class AppState: ObservableObject {
     @Published var filterMode: ServiceFilterMode = .all
     @Published var selectedServiceId: String?
 
-    @Published var logsByService: [String: [LogEntry]] = [:]
+    @Published var logsByService: [String: [IdentifiedLogLine]] = [:]
     @Published var logRevisionByService: [String: Int] = [:]
-    @Published var pauseAutoScroll = false
+    private var nextLogLineId = 0
     /// Maps each active view instance token to the serviceId whose logs it displays,
     /// so `MainDashboardView` and `InspectorWindowView` never collide on subscribe/unsubscribe.
     private var logSubscriptionOwners: [UUID: String] = [:]
     private var subscribedLogServiceIds: Set<String> = []
 
     @Published var loadedModelsByService: [String: [LoadedOllamaModel]] = [:]
-    @Published var isLoadingModels = false
+    @Published var loadingOllamaModels: Set<String> = []
     @Published var installedOllamaModelsByService: [String: [InstalledOllamaModel]] = [:]
-    @Published var isLoadingInstalledModels = false
+    @Published var loadingInstalledOllamaModels: Set<String> = []
+    @Published var ollamaModelsUpdatedAt: [String: Date] = [:]
+    @Published var ollamaModelsErrorByService: [String: String] = [:]
     @Published var activePullsByService: [String: [String: OllamaPullProgressEvent]] = [:]
     @Published var ollamaBusyModelActions: Set<String> = []
+
+    @Published var containerInspectByService: [String: ContainerInspectInfo] = [:]
+    @Published var containerInspectUpdatedAt: [String: Date] = [:]
+    @Published var containerInspectError: [String: String] = [:]
+    @Published var inspectingContainers: Set<String> = []
 
     @Published var discoveredContainers: [DiscoveredPodmanContainer] = []
     @Published var isPodmanMachineRunningForDiscovery = false
@@ -129,9 +141,14 @@ final class AppState: ObservableObject {
         return state(for: service.id)
     }
 
-    var selectedLogs: [LogEntry] {
+    var selectedLogs: [IdentifiedLogLine] {
         guard let service = selectedService else { return [] }
         return logsByService[service.id] ?? []
+    }
+
+    private func makeIdentifiedLogLine(_ entry: LogEntry) -> IdentifiedLogLine {
+        nextLogLineId += 1
+        return IdentifiedLogLine(id: nextLogLineId, entry: entry)
     }
 
     func state(for serviceId: String) -> ServiceState {
@@ -241,7 +258,8 @@ final class AppState: ObservableObject {
             if let updated = try? event.decodePayload(ServiceState.self) {
                 states[updated.serviceId] = updated
                 WidgetCenter.shared.reloadAllTimelines()
-                if services.first(where: { $0.id == updated.serviceId })?.type == .ollama {
+                let serviceType = services.first(where: { $0.id == updated.serviceId })?.type
+                if serviceType == .ollama {
                     if updated.status == .running, updated.serviceId == selectedService?.id {
                         let svcId = updated.serviceId
                         Task { [weak self] in
@@ -252,12 +270,16 @@ final class AppState: ObservableObject {
                     } else if updated.status == .stopped || updated.status == .error {
                         loadedModelsByService[updated.serviceId] = []
                     }
+                } else if serviceType == .podman {
+                    containerInspectByService.removeValue(forKey: updated.serviceId)
+                    containerInspectUpdatedAt.removeValue(forKey: updated.serviceId)
+                    containerInspectError.removeValue(forKey: updated.serviceId)
                 }
             }
         case .logLine:
             if let line = try? event.decodePayload(LogEntry.self) {
                 var lines = logsByService[line.serviceId] ?? []
-                lines.append(line)
+                lines.append(makeIdentifiedLogLine(line))
                 if lines.count > ToolDockDefaults.logBufferLines {
                     lines.removeFirst(lines.count - ToolDockDefaults.logBufferLines)
                 }
@@ -268,6 +290,9 @@ final class AppState: ObservableObject {
             if let payload = try? event.decodePayload(PodmanMachineStatePayload.self) {
                 podmanMachineState = payload.state
                 isPodmanMachineRunningForDiscovery = payload.state == .running
+                containerInspectByService.removeAll()
+                containerInspectUpdatedAt.removeAll()
+                containerInspectError.removeAll()
                 if payload.state == .running && showOnboardingSheet {
                     Task { [weak self] in
                         await self?.discoverPodmanContainers()
@@ -499,7 +524,15 @@ final class AppState: ObservableObject {
             logsByService.removeValue(forKey: id)
             logRevisionByService.removeValue(forKey: id)
             loadedModelsByService.removeValue(forKey: id)
+            loadingOllamaModels.remove(id)
             installedOllamaModelsByService.removeValue(forKey: id)
+            loadingInstalledOllamaModels.remove(id)
+            ollamaModelsUpdatedAt.removeValue(forKey: id)
+            ollamaModelsErrorByService.removeValue(forKey: id)
+            containerInspectByService.removeValue(forKey: id)
+            containerInspectUpdatedAt.removeValue(forKey: id)
+            containerInspectError.removeValue(forKey: id)
+            inspectingContainers.remove(id)
             activePullsByService.removeValue(forKey: id)
             let prefix = "\(id)::"
             ollamaBusyModelActions = ollamaBusyModelActions.filter { !$0.hasPrefix(prefix) }
@@ -553,7 +586,7 @@ final class AppState: ObservableObject {
                 .subscribeLogs,
                 payload: ServiceIDRequest(serviceId: serviceId)
             )
-            logsByService[serviceId] = response.entries
+            logsByService[serviceId] = response.entries.map { makeIdentifiedLogLine($0) }
             logRevisionByService[serviceId, default: 0] += 1
         } catch {
             subscribedLogServiceIds.remove(serviceId)
@@ -617,6 +650,53 @@ final class AppState: ObservableObject {
         }
     }
 
+    func stopPodmanMachine() async {
+        guard let daemonClient else { return }
+        do {
+            let response: StartPodmanMachineResponse = try await daemonClient.send(
+                .stopPodmanMachine
+            )
+            podmanMachineState = response.state
+            if response.state == .stopping {
+                showToast("Stopping Podman machine…")
+            }
+        } catch {
+            errorBanner = "Failed to stop Podman machine: \(error.localizedDescription)"
+        }
+    }
+
+    func inspectContainer(serviceId: String) async {
+        guard let daemonClient else { return }
+        guard inspectingContainers.insert(serviceId).inserted else { return }
+        defer { inspectingContainers.remove(serviceId) }
+        do {
+            let response: ContainerInspectResponse = try await daemonClient.send(
+                .inspectContainer,
+                payload: ServiceIDRequest(serviceId: serviceId),
+                timeout: 20.0
+            )
+            if !response.machineRunning {
+                containerInspectByService.removeValue(forKey: serviceId)
+                containerInspectUpdatedAt.removeValue(forKey: serviceId)
+                containerInspectError.removeValue(forKey: serviceId)
+                if !podmanMachineState.isTransitional && podmanMachineState != .unavailable {
+                    podmanMachineState = .stopped
+                }
+                return
+            }
+            if let inspect = response.inspect {
+                containerInspectByService[serviceId] = inspect
+            } else {
+                containerInspectByService.removeValue(forKey: serviceId)
+            }
+            containerInspectUpdatedAt[serviceId] = Date()
+            containerInspectError.removeValue(forKey: serviceId)
+        } catch {
+            // Preserve last-known-good cached inspect snapshot on transient errors.
+            containerInspectError[serviceId] = "Failed to inspect container: \(error.localizedDescription)"
+        }
+    }
+
     // MARK: - Ollama
 
     func isOllamaModelBusy(serviceId: String, model: String) -> Bool {
@@ -629,33 +709,35 @@ final class AppState: ObservableObject {
 
     func loadOllamaModels(serviceId: String) async {
         guard let daemonClient else { return }
-        isLoadingModels = true
-        defer { isLoadingModels = false }
+        guard loadingOllamaModels.insert(serviceId).inserted else { return }
+        defer { loadingOllamaModels.remove(serviceId) }
         do {
             let response: OllamaLoadedModelsResponse = try await daemonClient.send(
                 .ollamaLoadedModels,
                 payload: ServiceIDRequest(serviceId: serviceId)
             )
             loadedModelsByService[serviceId] = response.models
+            ollamaModelsUpdatedAt[serviceId] = Date()
+            ollamaModelsErrorByService.removeValue(forKey: serviceId)
         } catch {
-            loadedModelsByService[serviceId] = []
-            errorBanner = "Failed to load Ollama models: \(error.localizedDescription)"
+            ollamaModelsErrorByService[serviceId] = "Failed to load Ollama models: \(error.localizedDescription)"
         }
     }
 
     func refreshInstalledOllamaModels(serviceId: String) async {
         guard let daemonClient else { return }
-        isLoadingInstalledModels = true
-        defer { isLoadingInstalledModels = false }
+        guard loadingInstalledOllamaModels.insert(serviceId).inserted else { return }
+        defer { loadingInstalledOllamaModels.remove(serviceId) }
         do {
             let response: OllamaInstalledModelsResponse = try await daemonClient.send(
                 .ollamaInstalledModels,
                 payload: ServiceIDRequest(serviceId: serviceId)
             )
             installedOllamaModelsByService[serviceId] = response.models
+            ollamaModelsUpdatedAt[serviceId] = Date()
+            ollamaModelsErrorByService.removeValue(forKey: serviceId)
         } catch {
-            installedOllamaModelsByService[serviceId] = []
-            errorBanner = "Failed to list installed Ollama models: \(error.localizedDescription)"
+            ollamaModelsErrorByService[serviceId] = "Failed to list installed Ollama models: \(error.localizedDescription)"
         }
     }
 
@@ -761,6 +843,7 @@ final class AppState: ObservableObject {
             loadedModelsByService[serviceId]?.removeAll { $0.name == model }
             errorBanner = nil
             showToast("Unloaded \(model)")
+            await loadOllamaModels(serviceId: serviceId)
         } catch {
             errorBanner = "Failed to unload \(model): \(error.localizedDescription)"
         }

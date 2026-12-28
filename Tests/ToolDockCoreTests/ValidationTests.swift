@@ -338,10 +338,12 @@ final class ValidationTests {
 
     // MARK: - IPC Protocol & Framing
 
-    @Test("IPC contract defines 19 RPCs, 4 events, 8 error codes, and exact wire envelopes")
+    @Test("IPC contract defines 21 RPCs, 4 events, 8 error codes, and exact wire envelopes")
     func ipcContractCountsAndWireEnvelopes() throws {
-        #expect(IPCRequestName.allCases.count == 19)
+        #expect(IPCRequestName.allCases.count == 21)
+        #expect(IPCRequestName.allCases.contains(.inspectContainer))
         #expect(IPCRequestName.allCases.contains(.startPodmanMachine))
+        #expect(IPCRequestName.allCases.contains(.stopPodmanMachine))
         #expect(IPCRequestName.allCases.contains(.ollamaInstalledModels))
         #expect(IPCRequestName.allCases.contains(.ollamaPullModel))
         #expect(IPCRequestName.allCases.contains(.ollamaLoadModel))
@@ -349,6 +351,22 @@ final class ValidationTests {
         #expect(IPCEventName.allCases.count == 4)
         #expect(IPCEventName.allCases.contains(.ollamaPullProgress))
         #expect(IPCErrorCode.allCases.count == 8)
+
+        let inspectEnvelope = try IPCEnvelope.successResponse(
+            id: "req-inspect",
+            result: ContainerInspectResponse(
+                machineRunning: true,
+                inspect: ContainerInspectInfo(
+                    containerId: "abcdef0123456789",
+                    image: "postgres:16",
+                    state: "running",
+                    ports: [ContainerPortMapping(containerPort: "5432", proto: "tcp", hostIp: "127.0.0.1", hostPort: "5432")],
+                    mounts: [ContainerMount(type: "volume", source: "pgdata", destination: "/var/lib/postgresql/data", rw: true)]
+                )
+            )
+        )
+        let decodedInspect = try IPCFraming.decodeEnvelope(from: IPCFraming.encodeLine(inspectEnvelope))
+        #expect(try decodedInspect.decodeResult(ContainerInspectResponse.self).inspect?.image == "postgres:16")
 
         let req = try IPCEnvelope.request(
             id: "req-1",

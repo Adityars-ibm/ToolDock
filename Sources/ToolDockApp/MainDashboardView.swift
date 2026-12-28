@@ -5,6 +5,7 @@ import ToolDockCore
 struct MainDashboardView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.openWindow) private var openWindow
+    @State private var showStopPodmanConfirmation = false
 
     var body: some View {
         NavigationSplitView {
@@ -69,6 +70,18 @@ struct MainDashboardView: View {
         .sheet(isPresented: $appState.showOnboardingSheet) {
             OnboardingSheetView(editingService: appState.editingService)
                 .environmentObject(appState)
+        }
+        .confirmationDialog(
+            "Stop Podman Machine?",
+            isPresented: $showStopPodmanConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Stop Podman Machine", role: .destructive) {
+                Task { await appState.stopPodmanMachine() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Stopping the Podman machine stops all running containers inside the VM, including any not managed by ToolDock.")
         }
         .onAppear {
             appState.start()
@@ -152,15 +165,32 @@ struct MainDashboardView: View {
             if appState.hasPodmanServices {
                 let vmState = appState.podmanMachineState
                 let color = ServiceStatusStyle.podmanMachineColor(vmState)
-                HStack(spacing: 4) {
-                    Circle().fill(color).frame(width: 6, height: 6)
-                    Text("VM: \(vmState.rawValue)")
-                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                Menu {
+                    if vmState == .running {
+                        Button("Stop Podman Machine", role: .destructive) {
+                            showStopPodmanConfirmation = true
+                        }
+                    } else if vmState == .stopped || vmState == .error {
+                        Button("Start Podman Machine") {
+                            Task { await appState.startPodmanMachine() }
+                        }
+                    } else {
+                        Text("VM is \(vmState.rawValue)…")
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Circle().fill(color).frame(width: 6, height: 6)
+                        Text("VM: \(vmState.rawValue)")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().strokeBorder(color.opacity(0.45)))
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Capsule().strokeBorder(color.opacity(0.45)))
-                .help("Podman Machine state")
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .disabled(vmState.isTransitional || vmState == .unavailable)
+                .help("Podman Machine controls")
             }
         }
         .padding(.horizontal, 12)

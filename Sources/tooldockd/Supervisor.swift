@@ -336,7 +336,7 @@ public actor Supervisor {
         await emitServiceStateChanged(merged)
     }
 
-    // MARK: - 15 IPC RPC Implementations
+    // MARK: - 21 IPC RPC Implementations
 
     // 1. list_services
     public func listServices() -> ListServicesResponse {
@@ -756,6 +756,17 @@ public actor Supervisor {
         try await podmanAdapter.discoverContainers()
     }
 
+    // inspect_container
+    public func inspectContainer(serviceId: String) async throws -> ContainerInspectResponse {
+        guard let service = service(withId: serviceId) else {
+            throw IPCErrorPayload(code: .notFound, message: "Service '\(serviceId)' not found")
+        }
+        guard service.type == .podman else {
+            throw IPCErrorPayload(code: .validation, message: "Service '\(serviceId)' is not a podman service")
+        }
+        return try await podmanAdapter.inspectContainer(service: service)
+    }
+
     // 11. start_podman_machine (non-blocking)
     public func startPodmanMachine() -> StartPodmanMachineResponse {
         if podmanMachineOperationActive {
@@ -779,6 +790,41 @@ public actor Supervisor {
             podmanMachineState = finalState
         } catch {
             podmanMachineState = .error
+        }
+        await writeWidgetSnapshot()
+        await emitPodmanMachineStateChanged(podmanMachineState)
+    }
+
+    // stop_podman_machine (non-blocking)
+    public func stopPodmanMachine() -> StartPodmanMachineResponse {
+        if podmanMachineOperationActive {
+            return StartPodmanMachineResponse(state: podmanMachineState)
+        }
+        podmanMachineOperationActive = true
+        podmanMachineState = .stopping
+
+        Task {
+            await self.writeWidgetSnapshot()
+            await self.emitPodmanMachineStateChanged(.stopping)
+            await self.executeStopPodmanMachine()
+        }
+        return StartPodmanMachineResponse(state: .stopping)
+    }
+
+    private func executeStopPodmanMachine() async {
+        defer { podmanMachineOperationActive = false }
+        do {
+            let finalState = try await podmanAdapter.stopMachine()
+            podmanMachineState = finalState
+        } catch {
+            podmanMachineState = .error
+        }
+        if podmanMachineState == .stopped {
+            let podmanServices = config.services.filter { $0.type == .podman }
+            for service in podmanServices {
+                guard !activeOperations.contains(service.id) else { continue }
+                await applyReconciledState(.stopped(serviceId: service.id))
+            }
         }
         await writeWidgetSnapshot()
         await emitPodmanMachineStateChanged(podmanMachineState)

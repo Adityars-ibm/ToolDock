@@ -275,7 +275,37 @@ public actor PodmanAdapter: PodmanAdapterProtocol {
         return currentMachineState
     }
 
-    // MARK: - Discovery
+    public func stopMachine() async throws -> PodmanMachineState {
+        let podman = try await resolvePodmanBinary()
+        let settings = await settingsProvider()
+        await acquireVMLock()
+        defer { releaseVMLock() }
+
+        return await stopMachineLocked(podman: podman, machineName: settings.podmanMachineName)
+    }
+
+    private func stopMachineLocked(podman: String, machineName: String) async -> PodmanMachineState {
+        await updateMachineState(.stopping)
+        let stopResult = try? await cliRunner.run(
+            executable: podman,
+            arguments: ["machine", "stop", machineName],
+            timeout: timeouts.machineStop
+        )
+        if let stopResult, !stopResult.timedOut {
+            let combined = (stopResult.stdout + stopResult.stderr).lowercased()
+            let alreadyStopped = combined.contains("is not running") || combined.contains("already stopped")
+            if stopResult.exitCode == 0 || alreadyStopped {
+                stopAllLogStreams()
+                managedRunningServices.removeAll()
+                await updateMachineState(.stopped)
+                return .stopped
+            }
+        }
+        await updateMachineState(.error)
+        return .error
+    }
+
+    // MARK: - Discovery & Inspection
 
     public func discoverContainers() async throws -> DiscoverPodmanContainersResponse {
         let podman = try await resolvePodmanBinary()
@@ -303,6 +333,44 @@ public actor PodmanAdapter: PodmanAdapterProtocol {
 
         let containers = Self.parseContainers(from: result.stdout)
         return DiscoverPodmanContainersResponse(machineRunning: true, containers: containers)
+    }
+
+    public func inspectContainer(service: ServiceDefinition) async throws -> ContainerInspectResponse {
+        guard case .podman(let spec) = service.spec else {
+            throw IPCErrorPayload(code: .validation, message: "Service '\(service.id)' is not a podman service")
+        }
+
+        let podman = try await resolvePodmanBinary()
+        let settings = await settingsProvider()
+        let machineName = settings.podmanMachineName
+
+        if currentMachineState == .starting || currentMachineState == .stopping {
+            return ContainerInspectResponse(machineRunning: false, inspect: nil)
+        }
+
+        let state = await inspectMachineLocked(podman: podman, machineName: machineName)
+        guard state == .running else {
+            return ContainerInspectResponse(machineRunning: false, inspect: nil)
+        }
+
+        let args = Self.connectionArgs(for: machineName) + ["inspect", spec.containerName, "--format", "json"]
+        let result = try await cliRunner.run(
+            executable: podman,
+            arguments: args,
+            timeout: timeouts.listContainers
+        )
+        if result.timedOut {
+            throw IPCErrorPayload(
+                code: .internal,
+                message: "Timed out inspecting Podman container '\(spec.containerName)'"
+            )
+        }
+        if result.exitCode != 0 {
+            return ContainerInspectResponse(machineRunning: true, inspect: nil)
+        }
+
+        let info = try Self.parseContainerInspect(from: result.stdout)
+        return ContainerInspectResponse(machineRunning: true, inspect: info)
     }
 
     // MARK: - ServiceAdapter Lifecycle
@@ -561,17 +629,7 @@ public actor PodmanAdapter: PodmanAdapterProtocol {
             return
         }
 
-        await updateMachineState(.stopping)
-        let stopResult = try? await cliRunner.run(
-            executable: podman,
-            arguments: ["machine", "stop", machineName],
-            timeout: timeouts.machineStop
-        )
-        if let stopResult, !stopResult.timedOut, stopResult.exitCode == 0 {
-            await updateMachineState(.stopped)
-        } else {
-            await updateMachineState(.error)
-        }
+        _ = await stopMachineLocked(podman: podman, machineName: machineName)
     }
 
     // MARK: - Lazy Log Streaming
@@ -660,6 +718,96 @@ public actor PodmanAdapter: PodmanAdapterProtocol {
             let state = (item["State"] as? String) ?? "unknown"
             return DiscoveredPodmanContainer(name: normalizedName, image: image, state: state)
         }
+    }
+
+    public static func parseContainerInspect(from jsonOutput: String) throws -> ContainerInspectInfo {
+        let trimmed = jsonOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = trimmed.data(using: .utf8),
+              let rawArray = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
+              let item = rawArray.first else {
+            throw IPCErrorPayload(
+                code: .internal,
+                message: "Failed to parse podman inspect JSON output"
+            )
+        }
+
+        let containerId = (item["Id"] as? String) ?? ""
+
+        let configImage = (item["Config"] as? [String: Any])?["Image"] as? String
+        let imageCandidates = [item["ImageName"] as? String, configImage, item["Image"] as? String]
+        let image = imageCandidates.compactMap { candidate -> String? in
+            guard let candidate, !candidate.isEmpty else { return nil }
+            return candidate
+        }.first ?? ""
+
+        let state = ((item["State"] as? [String: Any])?["Status"] as? String) ?? "unknown"
+
+        var ports: [ContainerPortMapping] = []
+        if let networkSettings = item["NetworkSettings"] as? [String: Any],
+           let portsDict = networkSettings["Ports"] as? [String: Any] {
+            for (key, value) in portsDict {
+                let containerPort: String
+                let proto: String
+                if let slashIndex = key.lastIndex(of: "/") {
+                    containerPort = String(key[..<slashIndex])
+                    proto = String(key[key.index(after: slashIndex)...])
+                } else {
+                    containerPort = key
+                    proto = ""
+                }
+
+                if let bindings = value as? [[String: Any]], !bindings.isEmpty {
+                    for binding in bindings {
+                        let rawHostIp = binding["HostIp"] as? String
+                        let rawHostPort = binding["HostPort"] as? String
+                        let hostIp = (rawHostIp?.isEmpty == false) ? rawHostIp : nil
+                        let hostPort = (rawHostPort?.isEmpty == false) ? rawHostPort : nil
+                        ports.append(ContainerPortMapping(
+                            containerPort: containerPort,
+                            proto: proto,
+                            hostIp: hostIp,
+                            hostPort: hostPort
+                        ))
+                    }
+                } else {
+                    ports.append(ContainerPortMapping(
+                        containerPort: containerPort,
+                        proto: proto,
+                        hostIp: nil,
+                        hostPort: nil
+                    ))
+                }
+            }
+        }
+        ports.sort { lhs, rhs in
+            if lhs.containerPort != rhs.containerPort {
+                return lhs.containerPort < rhs.containerPort
+            }
+            if lhs.proto != rhs.proto {
+                return lhs.proto < rhs.proto
+            }
+            return (lhs.hostPort ?? "") < (rhs.hostPort ?? "")
+        }
+
+        var mounts: [ContainerMount] = []
+        if let rawMounts = item["Mounts"] as? [[String: Any]] {
+            mounts = rawMounts.map { mount in
+                ContainerMount(
+                    type: (mount["Type"] as? String) ?? "",
+                    source: (mount["Source"] as? String) ?? "",
+                    destination: (mount["Destination"] as? String) ?? "",
+                    rw: (mount["RW"] as? Bool) ?? true
+                )
+            }
+        }
+
+        return ContainerInspectInfo(
+            containerId: containerId,
+            image: image,
+            state: state,
+            ports: ports,
+            mounts: mounts
+        )
     }
 
     // MARK: - Default System Log Stream Spawner

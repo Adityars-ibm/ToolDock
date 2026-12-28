@@ -52,7 +52,13 @@ private actor FakePodmanAdapter: PodmanAdapterProtocol {
     var vmState: PodmanMachineState = .stopped
     var stopCalls = 0
     var startMachineCalls = 0
+    var stopMachineCalls = 0
+    var inspectContainerCalls = 0
     var stopLogStreamIDs: [String] = []
+    var inspectResult = ContainerInspectResponse(machineRunning: true, inspect: nil)
+
+    func setVMState(_ state: PodmanMachineState) { vmState = state }
+    func setInspectResult(_ result: ContainerInspectResponse) { inspectResult = result }
 
     func machineState() async -> PodmanMachineState { vmState }
 
@@ -60,11 +66,23 @@ private actor FakePodmanAdapter: PodmanAdapterProtocol {
         DiscoverPodmanContainersResponse(machineRunning: vmState == .running, containers: [])
     }
 
+    func inspectContainer(service: ServiceDefinition) async throws -> ContainerInspectResponse {
+        inspectContainerCalls += 1
+        return inspectResult
+    }
+
     func startMachine() async throws -> PodmanMachineState {
         startMachineCalls += 1
         try? await Task.sleep(nanoseconds: 50_000_000)
         vmState = .running
         return .running
+    }
+
+    func stopMachine() async throws -> PodmanMachineState {
+        stopMachineCalls += 1
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        vmState = .stopped
+        return .stopped
     }
 
     func reconcile(services: [ServiceDefinition]) async -> [ServiceState] {
@@ -351,5 +369,94 @@ struct SupervisorTests {
         #expect(await cmd.stopAllCalled == true)
         #expect(await ollama.stopAllCalled == true)
         #expect(await podman.stopCalls == 0)
+    }
+
+    @Test("inspectContainer validates service existence and type")
+    func inspectContainerValidation() async throws {
+        let podmanSvc = ServiceDefinition(
+            id: "pg",
+            name: "PG",
+            type: .podman,
+            spec: .podman(PodmanSpec(containerName: "pg"))
+        )
+        let (base, _, _, _, podman, _, supervisor) = try await makeFixture(
+            services: [makeCmd("c1"), podmanSvc]
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        do {
+            _ = try await supervisor.inspectContainer(serviceId: "missing")
+            Issue.record("Expected ERR_NOT_FOUND")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .notFound)
+        }
+
+        do {
+            _ = try await supervisor.inspectContainer(serviceId: "c1")
+            Issue.record("Expected ERR_VALIDATION")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .validation)
+        }
+
+        let expected = ContainerInspectResponse(
+            machineRunning: true,
+            inspect: ContainerInspectInfo(containerId: "abc", image: "postgres:16", state: "running")
+        )
+        await podman.setInspectResult(expected)
+        let actual = try await supervisor.inspectContainer(serviceId: "pg")
+        #expect(actual == expected)
+        #expect(await podman.inspectContainerCalls == 1)
+    }
+
+    @Test("stopPodmanMachine is non-blocking, deduplicates concurrent calls, emits events, and reconciles podman services")
+    func stopPodmanMachineLifecycle() async throws {
+        let pg = ServiceDefinition(
+            id: "pg",
+            name: "PG",
+            type: .podman,
+            spec: .podman(PodmanSpec(containerName: "pg"))
+        )
+        let (base, _, _, _, podman, _, supervisor) = try await makeFixture(services: [pg])
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        actor Events {
+            var machineStates: [PodmanMachineState] = []
+            var serviceStates: [ServiceState] = []
+            func record(_ env: IPCEnvelope) {
+                if env.eventName == .podmanMachineStateChanged,
+                   let payload = try? env.decodePayload(PodmanMachineStatePayload.self) {
+                    machineStates.append(payload.state)
+                } else if env.eventName == .serviceStateChanged,
+                          let payload = try? env.decodePayload(ServiceState.self) {
+                    serviceStates.append(payload)
+                }
+            }
+        }
+        let events = Events()
+        await supervisor.setEventHandlers(
+            onBroadcastEvent: { env in await events.record(env) },
+            onClientLogEvent: { _, _ in }
+        )
+
+        _ = try await supervisor.startService(serviceId: "pg")
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        let first = await supervisor.stopPodmanMachine()
+        let second = await supervisor.stopPodmanMachine()
+        #expect(first.state == .stopping)
+        #expect(second.state == .stopping)
+
+        try? await Task.sleep(nanoseconds: 200_000_000)
+
+        #expect(await podman.stopMachineCalls == 1)
+        let list = await supervisor.listServices()
+        #expect(list.podmanMachineState == .stopped)
+        #expect(list.states.first(where: { $0.serviceId == "pg" })?.status == .stopped)
+
+        let machineEvents = await events.machineStates
+        #expect(machineEvents.contains(.stopping))
+        #expect(machineEvents.last == .stopped)
+        let pgEvents = await events.serviceStates.filter { $0.serviceId == "pg" }
+        #expect(pgEvents.last?.status == .stopped)
     }
 }

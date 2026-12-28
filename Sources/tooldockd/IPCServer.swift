@@ -350,7 +350,7 @@ public final class IPCServer: @unchecked Sendable {
         }
     }
 
-    // MARK: - 15 RPC Router
+    // MARK: - 21 RPC Router
 
     private static func routeRequest(
         supervisor: Supervisor,
@@ -409,8 +409,17 @@ public final class IPCServer: @unchecked Sendable {
                 let result = try await supervisor.discoverPodmanContainers()
                 return try IPCEnvelope.successResponse(id: id, result: result)
 
+            case .inspectContainer:
+                let req = try envelope.decodePayload(ServiceIDRequest.self)
+                let result = try await supervisor.inspectContainer(serviceId: req.serviceId)
+                return try IPCEnvelope.successResponse(id: id, result: result)
+
             case .startPodmanMachine:
                 let result = await supervisor.startPodmanMachine()
+                return try IPCEnvelope.successResponse(id: id, result: result)
+
+            case .stopPodmanMachine:
+                let result = await supervisor.stopPodmanMachine()
                 return try IPCEnvelope.successResponse(id: id, result: result)
 
             case .ollamaLoadedModels:

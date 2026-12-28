@@ -21,7 +21,9 @@ public extension ServiceAdapter {
 public protocol PodmanAdapterProtocol: ServiceAdapter {
     func machineState() async -> PodmanMachineState
     func discoverContainers() async throws -> DiscoverPodmanContainersResponse
+    func inspectContainer(service: ServiceDefinition) async throws -> ContainerInspectResponse
     func startMachine() async throws -> PodmanMachineState
+    func stopMachine() async throws -> PodmanMachineState
     func reconcile(services: [ServiceDefinition]) async -> [ServiceState]
 }
 

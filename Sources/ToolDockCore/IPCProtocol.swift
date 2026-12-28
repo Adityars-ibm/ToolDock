@@ -73,7 +73,9 @@ public enum IPCRequestName: String, Codable, Sendable, CaseIterable, Hashable {
     case subscribeLogs = "subscribe_logs"
     case unsubscribeLogs = "unsubscribe_logs"
     case discoverPodmanContainers = "discover_podman_containers"
+    case inspectContainer = "inspect_container"
     case startPodmanMachine = "start_podman_machine"
+    case stopPodmanMachine = "stop_podman_machine"
     case ollamaLoadedModels = "ollama_loaded_models"
     case ollamaUnloadModel = "ollama_unload_model"
     case ollamaInstalledModels = "ollama_installed_models"
@@ -378,7 +380,7 @@ public enum IPCFraming {
     }
 }
 
-// MARK: - Typed Request & Response Payloads (15 RPCs)
+// MARK: - Typed Request & Response Payloads (21 RPCs)
 
 public struct EmptyPayload: Codable, Sendable, Equatable {
     public init() {}
@@ -497,7 +499,18 @@ public struct DiscoverPodmanContainersResponse: Codable, Sendable, Equatable {
     }
 }
 
-// 11. start_podman_machine
+// inspect_container
+public struct ContainerInspectResponse: Codable, Sendable, Equatable {
+    public var machineRunning: Bool
+    public var inspect: ContainerInspectInfo?
+
+    public init(machineRunning: Bool, inspect: ContainerInspectInfo?) {
+        self.machineRunning = machineRunning
+        self.inspect = inspect
+    }
+}
+
+// 11. start_podman_machine / stop_podman_machine
 public struct StartPodmanMachineResponse: Codable, Sendable, Equatable {
     public var state: PodmanMachineState
 

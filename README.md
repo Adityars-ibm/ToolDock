@@ -155,9 +155,9 @@ rm -f "$HOME/Library/Group Containers/<TEAM_ID>.td/status.json"
 
 ## Architecture Overview
 
-- `Sources/ToolDockCore/` — Shared models, IPC envelopes/protocol (**19 typed RPCs**, **4 push events**, **8 error codes**), `IPCSocketClient`, `Paths`, and `Validation`.
+- `Sources/ToolDockCore/` — Shared models, IPC envelopes/protocol (**21 typed RPCs**, **4 push events**, **8 error codes**), `IPCSocketClient`, `Paths`, `ShellCommandBuilder`, and `Validation`.
 - `Sources/tooldockd/` — Helper daemon (`Supervisor`, `IPCServer`, `ConfigStore`, `ShellEnv`, `LogRingBuffer`, `ServiceAdapter`, `CommandAdapter`, `PodmanAdapter`, `OllamaAdapter`, `main.swift`).
-- `Sources/ToolDockApp/` — Regular windowed macOS SwiftUI app (`LSUIElement = false`): `MainDashboardView` (`NavigationSplitView`), secondary `MenuBarExtra` popover, `OnboardingSheetView`, `InspectorWindowView` (`ServiceDetailView` with live logs & Ollama model management), `SettingsWindowView`, `AppState`, and `DaemonClient`.
+- `Sources/ToolDockApp/` — Regular windowed macOS SwiftUI app (`LSUIElement = false`): `MainDashboardView` (`NavigationSplitView` with global `VM:` menu controls), secondary `MenuBarExtra` popover, `OnboardingSheetView`, `InspectorWindowView`, tabbed `ServiceDetailView` (Ollama `Models` | `Logs`, Podman `Overview` | `Logs`, Command quick actions + `Logs`), `SettingsWindowView`, `AppState`, and `DaemonClient`.
 - `Sources/ToolDockShared/` — Shared `ToggleServiceIntent` compiled into both `ToolDockApp` and `ToolDockWidget`.
 - `Sources/ToolDockWidget/` — Sandboxed `systemMedium` WidgetKit extension reading `status.json` (up to 6 tiles, 5s transitional / 900s idle refresh).
 - `Config/` — Entitlements and `Info.plist` / `SMAppService` LaunchAgent templates.
