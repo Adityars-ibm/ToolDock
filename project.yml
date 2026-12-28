@@ -1,0 +1,132 @@
+name: ToolDock
+options:
+  bundleIdPrefix: com.tooldock
+  deploymentTarget:
+    macOS: "14.0"
+  xcodeVersion: "15.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    SWIFT_VERSION: "5.10"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    APP_GROUP_ID: "$(TeamIdentifierPrefix)td"
+    CODE_SIGN_STYLE: Automatic
+    # Apple Developer Team ID (override via xcodebuild DEVELOPMENT_TEAM=<TEAM_ID>)
+    DEVELOPMENT_TEAM: "596P9T75J7"
+
+packages:
+  ToolDockPackage:
+    path: .
+
+targets:
+  ToolDockApp:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/ToolDockApp
+      - path: Sources/ToolDockShared/ToggleServiceIntent.swift
+    settings:
+      base:
+        PRODUCT_NAME: ToolDock
+        PRODUCT_BUNDLE_IDENTIFIER: com.tooldock.app
+        APP_GROUP_ID: "$(TeamIdentifierPrefix)td"
+        INFOPLIST_FILE: Config/ToolDockApp-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/ToolDock.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_APP_SANDBOX: NO
+        COMBINE_HIDPI_IMAGES: YES
+        ASSETCATALOG_COMPILER_APPICON_NAME: ""
+    dependencies:
+      - package: ToolDockPackage
+        product: ToolDockCore
+      - target: ToolDockWidget
+        embed: true
+        codeSign: true
+        removeHeaders: true
+    postBuildScripts:
+      - name: Build, Sign & Embed tooldockd
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+
+          if [ -z "${DEVELOPMENT_TEAM:-}" ]; then
+            echo "error: DEVELOPMENT_TEAM is empty. Set your Apple Developer Team ID so \$(TeamIdentifierPrefix)td expands to <TEAM_ID>.td." >&2
+            exit 1
+          fi
+
+          if [ "${CONFIGURATION}" = "Release" ]; then
+            SWIFTPM_CONFIG="release"
+          else
+            SWIFTPM_CONFIG="debug"
+          fi
+
+          # Avoid inheriting Xcode's SDK/platform overrides when invoking SwiftPM for the macOS helper.
+          env -u SDKROOT -u TOOLCHAINS swift build \
+            --package-path "${SRCROOT}" \
+            --product tooldockd \
+            -c "${SWIFTPM_CONFIG}"
+
+          SWIFTPM_BIN_DIR="$(env -u SDKROOT -u TOOLCHAINS swift build \
+            --package-path "${SRCROOT}" \
+            --product tooldockd \
+            -c "${SWIFTPM_CONFIG}" \
+            --show-bin-path)"
+          DAEMON_SRC="${SWIFTPM_BIN_DIR}/tooldockd"
+
+          HELPERS_DIR="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Helpers"
+          LAUNCH_AGENTS_DIR="${TARGET_BUILD_DIR}/${CONTENTS_FOLDER_PATH}/Library/LaunchAgents"
+          mkdir -p "${HELPERS_DIR}" "${LAUNCH_AGENTS_DIR}"
+
+          DERIVED_ENTITLEMENTS="${DERIVED_FILE_DIR}/tooldockd.entitlements"
+          mkdir -p "${DERIVED_FILE_DIR}"
+          sed "s|\$(TeamIdentifierPrefix)|${DEVELOPMENT_TEAM}.|g" \
+            "${SRCROOT}/Config/tooldockd.entitlements" > "${DERIVED_ENTITLEMENTS}"
+
+          DAEMON_DST="${HELPERS_DIR}/tooldockd"
+          cp -f "${DAEMON_SRC}" "${DAEMON_DST}"
+          chmod 755 "${DAEMON_DST}"
+
+          SIGN_IDENTITY="${EXPANDED_CODE_SIGN_IDENTITY:-}"
+          if [ -z "${SIGN_IDENTITY}" ] || [ "${SIGN_IDENTITY}" = "-" ]; then
+            codesign --force --sign "-" --entitlements "${DERIVED_ENTITLEMENTS}" --timestamp=none "${DAEMON_DST}"
+          else
+            codesign --force --sign "${SIGN_IDENTITY}" --options runtime --entitlements "${DERIVED_ENTITLEMENTS}" "${DAEMON_DST}"
+          fi
+
+          PLIST_DST="${LAUNCH_AGENTS_DIR}/com.tooldock.daemon.plist"
+          cp -f "${SRCROOT}/Config/com.tooldock.daemon.plist" "${PLIST_DST}"
+          chmod 644 "${PLIST_DST}"
+
+  ToolDockWidget:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: Sources/ToolDockWidget
+      - path: Sources/ToolDockShared/ToggleServiceIntent.swift
+    settings:
+      base:
+        PRODUCT_NAME: ToolDockWidget
+        PRODUCT_BUNDLE_IDENTIFIER: com.tooldock.app.widget
+        APP_GROUP_ID: "$(TeamIdentifierPrefix)td"
+        INFOPLIST_FILE: Config/ToolDockWidget-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/ToolDockWidget.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_APP_SANDBOX: YES
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: ToolDockPackage
+        product: ToolDockCore
+
+schemes:
+  ToolDockApp:
+    build:
+      targets:
+        ToolDockApp: all
+        ToolDockWidget: all
+    run:
+      config: Debug
+    archive:
+      config: Release

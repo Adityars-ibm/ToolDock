@@ -1,0 +1,20 @@
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Xcode / XcodeGen generated project
+ToolDock.xcodeproj/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+*.moved-aside
+*.xcworkspace/xcuserdata/
+
+# macOS & editor files
+.DS_Store
+*.swp
+*~
+
+# Local environment / secrets
+.env
+.env.*
