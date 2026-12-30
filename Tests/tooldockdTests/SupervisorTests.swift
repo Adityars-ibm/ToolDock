@@ -11,6 +11,7 @@ private actor FakeCommandAdapter: CommandAdapterProtocol {
     var stopAllCalled = false
     var startedIDs: [String] = []
     var stoppedIDs: [String] = []
+    var runningStates: [String: ServiceState] = [:]
 
     func setStartDelay(_ delay: TimeInterval) { startDelay = delay }
     func setStopDelay(_ delay: TimeInterval) { stopDelay = delay }
@@ -23,7 +24,9 @@ private actor FakeCommandAdapter: CommandAdapterProtocol {
             try? await Task.sleep(nanoseconds: UInt64(startDelay * 1_000_000_000))
         }
         activeCount -= 1
-        return ServiceState(serviceId: service.id, status: .running, pid: 100)
+        let running = ServiceState(serviceId: service.id, status: .running, pid: 100)
+        runningStates[service.id] = running
+        return running
     }
 
     func stop(service: ServiceDefinition) async throws -> ServiceState {
@@ -31,6 +34,7 @@ private actor FakeCommandAdapter: CommandAdapterProtocol {
             try? await Task.sleep(nanoseconds: UInt64(stopDelay * 1_000_000_000))
         }
         stoppedIDs.append(service.id)
+        runningStates.removeValue(forKey: service.id)
         return .stopped(serviceId: service.id, exitCode: 0)
     }
 
@@ -40,7 +44,7 @@ private actor FakeCommandAdapter: CommandAdapterProtocol {
     }
 
     func inspect(service: ServiceDefinition) async -> ServiceState {
-        .stopped(serviceId: service.id)
+        runningStates[service.id] ?? .stopped(serviceId: service.id)
     }
 
     func stopAllManaged(gracePeriod: TimeInterval) async {
@@ -163,6 +167,7 @@ private actor KilledGroups {
 struct SupervisorTests {
     private func makeFixture(
         services: [ServiceDefinition],
+        checkWorkingDirectoryExists: Bool = false,
         removeTimeouts: Supervisor.RemoveTimeouts = .default,
         daemonStartupTvSec: UInt64 = 1000,
         bootTime: UInt64? = 500,
@@ -189,7 +194,7 @@ struct SupervisorTests {
             commandAdapter: cmd,
             podmanAdapter: podman,
             ollamaAdapter: ollama,
-            checkWorkingDirectoryExists: false,
+            checkWorkingDirectoryExists: checkWorkingDirectoryExists,
             removeTimeouts: removeTimeouts,
             daemonStartupTvSec: daemonStartupTvSec,
             bootTimeProvider: { bootTime },
@@ -458,5 +463,211 @@ struct SupervisorTests {
         #expect(machineEvents.last == .stopped)
         let pgEvents = await events.serviceStates.filter { $0.serviceId == "pg" }
         #expect(pgEvents.last?.status == .stopped)
+    }
+
+    @Test("addService and updateService validate linked .env files when checkWorkingDirectoryExists is true")
+    func envFileValidationOnSave() async throws {
+        let (base, _, store, _, _, _, supervisor) = try await makeFixture(
+            services: [],
+            checkWorkingDirectoryExists: true
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let cwd = base.appendingPathComponent("project", isDirectory: true)
+        try FileManager.default.createDirectory(at: cwd, withIntermediateDirectories: true)
+
+        // Synthetic dummy test fixture only (not a real credential).
+        let dummySecret = ["sk", "fake", "sup", "0001"].joined(separator: "-") // ggignore
+
+        // 1. Missing .env blocks addService.
+        let missingSvc = ServiceDefinition(
+            id: "env-svc",
+            name: "EnvSvc",
+            type: .command,
+            spec: .command(CommandSpec(shellCommand: "sleep 1", cwd: cwd.path, envFile: ".env"))
+        )
+        do {
+            _ = try await supervisor.addService(AddServiceRequest(service: missingSvc))
+            Issue.record("Expected ERR_VALIDATION for missing .env")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .validation)
+            #expect(error.message.contains(".env"))
+        }
+
+        // 2. Malformed .env blocks addService without leaking secret value.
+        let badEnvURL = cwd.appendingPathComponent(".env.bad")
+        try Data("TOKEN=\"\(dummySecret)\n".utf8).write(to: badEnvURL)
+        let badSvc = ServiceDefinition(
+            id: "env-svc",
+            name: "EnvSvc",
+            type: .command,
+            spec: .command(CommandSpec(shellCommand: "sleep 1", cwd: cwd.path, envFile: ".env.bad"))
+        )
+        do {
+            _ = try await supervisor.addService(AddServiceRequest(service: badSvc))
+            Issue.record("Expected ERR_VALIDATION for malformed .env")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .validation)
+            #expect(!error.message.contains(dummySecret))
+        }
+
+        // 3. Directory path blocks addService.
+        let dirEnvURL = cwd.appendingPathComponent(".env.dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: dirEnvURL, withIntermediateDirectories: true)
+        let dirSvc = ServiceDefinition(
+            id: "env-svc",
+            name: "EnvSvc",
+            type: .command,
+            spec: .command(CommandSpec(shellCommand: "sleep 1", cwd: cwd.path, envFile: ".env.dir"))
+        )
+        do {
+            _ = try await supervisor.addService(AddServiceRequest(service: dirSvc))
+            Issue.record("Expected ERR_VALIDATION for directory .env")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .validation)
+        }
+
+        // 4. FIFO path blocks addService non-blockingly.
+        let fifoPath = cwd.appendingPathComponent(".env.fifo").path
+        #expect(mkfifo(fifoPath, 0o600) == 0)
+        let fifoSvc = ServiceDefinition(
+            id: "env-svc",
+            name: "EnvSvc",
+            type: .command,
+            spec: .command(CommandSpec(shellCommand: "sleep 1", cwd: cwd.path, envFile: ".env.fifo"))
+        )
+        do {
+            _ = try await supervisor.addService(AddServiceRequest(service: fifoSvc))
+            Issue.record("Expected ERR_VALIDATION for FIFO .env")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .validation)
+        }
+
+        // 5. Valid .env allows addService.
+        let validEnvURL = cwd.appendingPathComponent(".env")
+        try Data("API_URL=http://localhost:8080\n".utf8).write(to: validEnvURL)
+        let added = try await supervisor.addService(AddServiceRequest(service: missingSvc))
+        if case .command(let spec) = added.service.spec {
+            #expect(spec.envFile == ".env")
+            #expect(spec.env.isEmpty)
+        } else {
+            Issue.record("Expected command spec")
+        }
+
+        // 6. updateService blocks invalid .env (missing/malformed/dir/fifo).
+        for badPath in [".env.missing", ".env.bad", ".env.dir", ".env.fifo"] {
+            let updatedBad = ServiceDefinition(
+                id: "env-svc",
+                name: "EnvSvc",
+                type: .command,
+                spec: .command(CommandSpec(shellCommand: "sleep 1", cwd: cwd.path, envFile: badPath))
+            )
+            do {
+                _ = try await supervisor.updateService(UpdateServiceRequest(service: updatedBad))
+                Issue.record("Expected ERR_VALIDATION for updateService with \(badPath)")
+            } catch let error as IPCErrorPayload {
+                #expect(error.code == .validation)
+            }
+        }
+
+        // 7. Start service, then switch Linked -> Inline clears envFile and sets restartRequired.
+        _ = try await supervisor.startService(serviceId: "env-svc")
+        try? await Task.sleep(nanoseconds: 150_000_000)
+
+        let inlineSvc = ServiceDefinition(
+            id: "env-svc",
+            name: "EnvSvc",
+            type: .command,
+            spec: .command(CommandSpec(shellCommand: "sleep 1", cwd: cwd.path, env: ["MODE": "inline"], envFile: nil))
+        )
+        let switchedToInline = try await supervisor.updateService(UpdateServiceRequest(service: inlineSvc))
+        #expect(switchedToInline.restartRequired == true)
+        if case .command(let spec) = switchedToInline.service.spec {
+            #expect(spec.env == ["MODE": "inline"])
+            #expect(spec.envFile == nil)
+        } else {
+            Issue.record("Expected command spec")
+        }
+
+        // 8. Switch Inline -> Linked clears env and preserves restartRequired.
+        let switchedToLinked = try await supervisor.updateService(UpdateServiceRequest(service: missingSvc))
+        #expect(switchedToLinked.restartRequired == true)
+        if case .command(let spec) = switchedToLinked.service.spec {
+            #expect(spec.env.isEmpty)
+            #expect(spec.envFile == ".env")
+        } else {
+            Issue.record("Expected command spec")
+        }
+
+        // Verify persisted config omits inline env.
+        let reloaded = try await store.loadConfig()
+        let saved = try #require(reloaded.services.first(where: { $0.id == "env-svc" }))
+        if case .command(let spec) = saved.spec {
+            #expect(spec.env.isEmpty)
+            #expect(spec.envFile == ".env")
+        } else {
+            Issue.record("Expected command spec")
+        }
+    }
+
+    @Test("Concurrent removeService calls re-resolve indices safely after stop awaits")
+    func concurrentRemoveServiceIndexSafety() async throws {
+        let services = [makeCmd("s1"), makeCmd("s2"), makeCmd("s3")]
+        let (base, _, store, cmd, _, _, supervisor) = try await makeFixture(services: services)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        await cmd.setStartDelay(0.01)
+        await cmd.setStopDelay(0.08)
+        _ = try await supervisor.startService(serviceId: "s1")
+        _ = try await supervisor.startService(serviceId: "s2")
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { _ = try await supervisor.removeService(serviceId: "s1") }
+            group.addTask { _ = try await supervisor.removeService(serviceId: "s2") }
+            try await group.waitForAll()
+        }
+
+        let remaining = try await store.loadConfig().services.map(\.id)
+        #expect(remaining == ["s3"])
+    }
+
+    @Test("Fast-exiting command process ends in error state rather than staying running")
+    func fastExitCommandDoesNotStayRunning() async throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tooldock-fast-exit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let paths = ToolDockPaths(baseDirectory: base)
+        let store = ConfigStore(paths: paths)
+        try await store.ensureDirectories()
+
+        let svc = ServiceDefinition(
+            id: "fast-fail",
+            name: "Fast Fail",
+            type: .command,
+            spec: .command(CommandSpec(shellCommand: "exit 42", cwd: base.path))
+        )
+        let adapter = CommandAdapter(
+            shellEnv: ShellEnv(path: "/usr/bin:/bin"),
+            logBufferProvider: { LogRingBuffer(serviceId: $0) },
+            onStateChange: { _ in },
+            onRuntimeRecordChange: { _, _ in }
+        )
+        let state = try await adapter.start(service: svc)
+        if state.status == .running {
+            let deadline = Date().addingTimeInterval(2.0)
+            var current = state
+            while current.status == .running && Date() < deadline {
+                try? await Task.sleep(nanoseconds: 20_000_000)
+                current = await adapter.inspect(service: svc)
+            }
+            #expect(current.status == .error)
+            #expect(current.exitCode == 42)
+        } else {
+            #expect(state.status == .error)
+            #expect(state.exitCode == 42)
+        }
     }
 }

@@ -25,30 +25,38 @@ struct ToggleServiceIntent: AppIntent {
     }
 
     func perform() async throws -> some IntentResult {
+        defer { WidgetCenter.shared.reloadAllTimelines() }
+
         let paths = try ToolDockPaths.live()
         let client = IPCSocketClient(socketPath: paths.socketPath)
 
         let requestName: IPCRequestName = shouldStart ? .startService : .stopService
+        let priorStatus: ServiceStatus = shouldStart ? .stopped : .running
         let payload = ServiceIDRequest(serviceId: serviceId)
-        let _: ServiceStateResponse = try await client.sendRequest(name: requestName, payload: payload)
+        let response: ServiceStateResponse = try await client.sendRequest(
+            name: requestName,
+            payload: payload,
+            timeout: 3.0
+        )
 
-        // Poll status.json briefly (up to 2s) so fast command transitions settle
-        // before asking WidgetKit to reload timelines.
-        let deadline = Date().addingTimeInterval(2.0)
-        let decoder = JSONDecoder()
+        // If the daemon returned a transitional state, poll status.json briefly (up to 2s)
+        // without breaking at 0 ms on the stale pre-click snapshot.
+        if response.state.status.isTransitional {
+            let deadline = Date().addingTimeInterval(2.0)
+            let decoder = JSONDecoder()
 
-        while Date() < deadline {
-            if let data = try? Data(contentsOf: paths.widgetSnapshotFile),
-               let snapshot = try? decoder.decode(WidgetSnapshot.self, from: data),
-               let entry = snapshot.services.first(where: { $0.id == serviceId }) {
-                if !entry.status.isTransitional {
-                    break
+            while Date() < deadline {
+                if let data = try? Data(contentsOf: paths.widgetSnapshotFile),
+                   let snapshot = try? decoder.decode(WidgetSnapshot.self, from: data),
+                   let entry = snapshot.services.first(where: { $0.id == serviceId }) {
+                    if entry.status != priorStatus && !entry.status.isTransitional {
+                        break
+                    }
                 }
+                try await Task.sleep(nanoseconds: 150_000_000)
             }
-            try await Task.sleep(nanoseconds: 150_000_000)
         }
 
-        WidgetCenter.shared.reloadAllTimelines()
         return .result()
     }
 }

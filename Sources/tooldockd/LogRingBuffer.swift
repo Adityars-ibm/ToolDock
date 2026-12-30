@@ -16,9 +16,14 @@ public actor LogRingBuffer {
         let byteCount: Int
     }
 
+    private struct SubscriberEntry {
+        let token: UUID
+        let continuation: AsyncStream<LogEntry>.Continuation
+    }
+
     private var entries: [StoredEntry] = []
     private var totalBytes: Int = 0
-    private var subscribers: [UUID: AsyncStream<LogEntry>.Continuation] = [:]
+    private var subscribers: [UUID: SubscriberEntry] = [:]
 
     public init(
         serviceId: String,
@@ -89,8 +94,8 @@ public actor LogRingBuffer {
             totalBytes -= removed.byteCount
         }
 
-        for continuation in subscribers.values {
-            continuation.yield(entry)
+        for subscriber in subscribers.values {
+            subscriber.continuation.yield(entry)
         }
         return entry
     }
@@ -113,18 +118,20 @@ public actor LogRingBuffer {
     }
 
     /// Registers a subscriber and returns `(snapshot, liveStream)`.
-    /// Replacing an existing subscriber with the same `id` finishes the previous stream cleanly.
+    /// Replacing an existing subscriber with the same `id` finishes the previous stream cleanly
+    /// without letting the old stream's async `onTermination` evict the new subscriber.
     public func subscribe(id: UUID) -> (snapshot: [LogEntry], stream: AsyncStream<LogEntry>) {
         if let existing = subscribers.removeValue(forKey: id) {
-            existing.finish()
+            existing.continuation.finish()
         }
 
+        let token = UUID()
         let currentSnapshot = snapshot()
         let stream = AsyncStream<LogEntry> { continuation in
-            subscribers[id] = continuation
+            subscribers[id] = SubscriberEntry(token: token, continuation: continuation)
             continuation.onTermination = { [weak self] _ in
                 Task {
-                    await self?.handleStreamTermination(id: id)
+                    await self?.handleStreamTermination(id: id, token: token)
                 }
             }
         }
@@ -134,8 +141,8 @@ public actor LogRingBuffer {
     /// Unsubscribes `id` and returns the remaining subscriber count.
     @discardableResult
     public func unsubscribe(id: UUID) -> Int {
-        if let continuation = subscribers.removeValue(forKey: id) {
-            continuation.finish()
+        if let existing = subscribers.removeValue(forKey: id) {
+            existing.continuation.finish()
         }
         return subscribers.count
     }
@@ -147,13 +154,15 @@ public actor LogRingBuffer {
     public func removeAllSubscribers() {
         let all = subscribers.values
         subscribers.removeAll()
-        for continuation in all {
-            continuation.finish()
+        for subscriber in all {
+            subscriber.continuation.finish()
         }
     }
 
-    private func handleStreamTermination(id: UUID) {
-        subscribers.removeValue(forKey: id)
+    private func handleStreamTermination(id: UUID, token: UUID) {
+        if subscribers[id]?.token == token {
+            subscribers.removeValue(forKey: id)
+        }
     }
 }
 

@@ -23,6 +23,7 @@ private struct UnifiedOllamaModelRow: Identifiable, Equatable {
 
 struct OllamaModelsTabView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.desktopTypography) private var typo
 
     let service: ServiceDefinition
     let state: ServiceState
@@ -62,6 +63,12 @@ struct OllamaModelsTabView: View {
         return "http://\(formattedHost):\(port)"
     }
 
+    private var isDefaultOllamaEndpoint: Bool {
+        let host = service.spec.ollamaSpec?.host ?? OllamaSpec.defaultHost
+        let port = service.port ?? OllamaSpec.defaultPort
+        return (host == "127.0.0.1" || host == "localhost") && port == OllamaSpec.defaultPort
+    }
+
     private var memorySummary: (loadedTotal: Int64, vramTotal: Int64, ramTotal: Int64) {
         var loadedTotal: Int64 = 0
         var vramTotal: Int64 = 0
@@ -96,7 +103,6 @@ struct OllamaModelsTabView: View {
         var matchedLoadedIndices: Set<Int> = []
         var rows: [UnifiedOllamaModelRow] = []
 
-        // Build lookup indices for loaded models: exact name and :latest-normalized name.
         var exactLoadedIndex: [String: Int] = [:]
         var canonicalLoadedIndex: [String: Int] = [:]
         for (idx, loaded) in loadedModels.enumerated() {
@@ -133,7 +139,6 @@ struct OllamaModelsTabView: View {
             ))
         }
 
-        // Preserve loaded-only models missing from /api/tags.
         for (idx, loaded) in loadedModels.enumerated() where !matchedLoadedIndices.contains(idx) {
             rows.append(UnifiedOllamaModelRow(
                 name: loaded.name,
@@ -171,7 +176,7 @@ struct OllamaModelsTabView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             summaryAndFreshnessStrip
             baseURLRow
 
@@ -181,12 +186,12 @@ struct OllamaModelsTabView: View {
 
             if !isRunning {
                 Spacer()
-                VStack(spacing: 8) {
+                VStack(spacing: 12) {
                     Image(systemName: "cube.transparent")
-                        .font(.system(size: 28))
+                        .font(typo.emptyIcon)
                         .foregroundStyle(.secondary)
                     Text("Start Ollama to pull, load, unload, or delete models.")
-                        .font(.caption)
+                        .font(typo.body)
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity)
@@ -195,7 +200,7 @@ struct OllamaModelsTabView: View {
                 pullBar
 
                 if !activePulls.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         ForEach(activePulls, id: \.model) { pull in
                             ollamaPullRow(pull)
                         }
@@ -206,7 +211,8 @@ struct OllamaModelsTabView: View {
                 modelList
             }
         }
-        .padding(16)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .alert(
             "Delete model \(modelPendingDeletion ?? "")?",
@@ -246,15 +252,15 @@ struct OllamaModelsTabView: View {
         let count = unifiedModels.count
         let diskPrefix = disk.isApproximate ? "~" : ""
 
-        return HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
                     Text(count == 1 ? "1 model" : "\(count) models")
-                        .font(.caption.weight(.semibold))
+                        .font(typo.bodySemibold)
                     Text("·")
                         .foregroundStyle(.secondary)
                     Text("Disk \(diskPrefix)\(Self.formatBytes(disk.bytes))")
-                        .font(.caption2)
+                        .font(typo.secondary)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                         .help(disk.isApproximate ? "Approximate (some installed models lack digest metadata)" : "Deduplicated by model digest")
@@ -263,16 +269,16 @@ struct OllamaModelsTabView: View {
                 if mem.loadedTotal > 0 {
                     HStack(spacing: 6) {
                         Text("Loaded \(Self.formatBytes(mem.loadedTotal))")
-                            .font(.caption2.weight(.medium))
+                            .font(typo.secondaryMedium)
                             .foregroundStyle(.green)
                         Text("(\(Self.formatBytes(mem.vramTotal)) VRAM\(mem.ramTotal > 0 ? " · \(Self.formatBytes(mem.ramTotal)) RAM" : ""))")
-                            .font(.caption2)
+                            .font(typo.secondary)
                             .foregroundStyle(.secondary)
                     }
                     .monospacedDigit()
                 } else {
                     Text("No models loaded in memory")
-                        .font(.caption2)
+                        .font(typo.secondary)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -281,24 +287,21 @@ struct OllamaModelsTabView: View {
 
             if let updatedAt = appState.ollamaModelsUpdatedAt[service.id] {
                 Text("Updated \(Self.formatClock(updatedAt))")
-                    .font(.system(.caption2, design: .monospaced))
+                    .font(typo.monoSecondary)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
 
             Button {
-                Task {
-                    await appState.loadOllamaModels(serviceId: service.id)
-                    await appState.refreshInstalledOllamaModels(serviceId: service.id)
-                }
+                Task { await appState.refreshAllOllamaModels(serviceId: service.id) }
             } label: {
                 if isRefreshing {
-                    ProgressView().controlSize(.mini)
+                    ProgressView().controlSize(.small)
                 } else {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
             }
-            .controlSize(.small)
+            .controlSize(typo.secondaryControlSize)
             .keyboardShortcut("r", modifiers: .command)
             .disabled(isRefreshing || !isRunning)
             .help("Refresh loaded and installed Ollama models (⌘R)")
@@ -306,50 +309,54 @@ struct OllamaModelsTabView: View {
     }
 
     private var baseURLRow: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Text("Base URL")
-                .font(.caption2.weight(.medium))
+                .font(typo.secondaryMedium)
                 .foregroundStyle(.secondary)
             Text(serverBaseURL)
-                .font(.system(.caption2, design: .monospaced))
+                .font(typo.monoSecondary)
                 .textSelection(.enabled)
             Button {
                 copyToPasteboard(serverBaseURL, toast: "Copied \(serverBaseURL)")
             } label: {
                 Image(systemName: "doc.on.doc")
-                    .font(.caption2)
+                    .font(typo.secondary)
+                    .frame(minWidth: 24, minHeight: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .help("Copy Ollama server base URL")
+            .accessibilityLabel("Copy Ollama server base URL")
             Spacer()
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.06)))
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.secondary.opacity(0.06)))
     }
 
     private func inlineErrorBanner(_ message: String) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
-                .font(.caption2)
+                .font(typo.body)
             Text(message)
-                .font(.caption2)
+                .font(typo.secondary)
                 .foregroundStyle(.primary)
-                .lineLimit(2)
+                .lineLimit(3)
+                .textSelection(.enabled)
             Spacer()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.12)))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.orange.opacity(0.12)))
     }
 
     private var pullBar: some View {
         let trimmedPull = pullModelName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return HStack(spacing: 6) {
+        return HStack(spacing: 8) {
             TextField("Pull model (e.g. llama3.2:3b)", text: $pullModelName)
                 .textFieldStyle(.roundedBorder)
-                .font(.system(.caption, design: .monospaced))
+                .font(typo.monoBody)
                 .onSubmit {
                     guard !trimmedPull.isEmpty else { return }
                     let target = trimmedPull
@@ -361,53 +368,57 @@ struct OllamaModelsTabView: View {
                 pullModelName = ""
                 Task { await appState.pullOllamaModel(serviceId: service.id, model: target) }
             }
-            .controlSize(.small)
+            .controlSize(typo.primaryControlSize)
             .disabled(trimmedPull.isEmpty)
         }
     }
 
     private var searchAndFilterBar: some View {
-        HStack(spacing: 8) {
-            HStack(spacing: 5) {
+        HStack(spacing: 10) {
+            HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                    .font(.caption2)
+                    .font(typo.secondary)
                 TextField("Search models, params, quant…", text: $searchQuery)
                     .textFieldStyle(.plain)
-                    .font(.caption)
+                    .font(typo.body)
                 if !searchQuery.isEmpty {
                     Button {
                         searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .font(.caption2)
+                            .font(typo.secondary)
+                            .frame(minWidth: 24, minHeight: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Clear model search")
                 }
             }
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
-            .frame(maxWidth: 260)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .textBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.secondary.opacity(0.25)))
+            .frame(maxWidth: 340)
 
-            HStack(spacing: 4) {
+            HStack(spacing: 6) {
                 ForEach(OllamaModelFilter.allCases) { option in
                     let isActive = filter == option
                     Button {
                         filter = option
                     } label: {
                         Text(option.rawValue)
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
+                            .font(typo.badge)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
                             .background(
                                 Capsule().fill(isActive ? Color.accentColor : Color.secondary.opacity(0.14))
                             )
                             .foregroundStyle(isActive ? Color.white : Color.primary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityAddTraits(isActive ? .isSelected : [])
                 }
             }
 
@@ -421,14 +432,14 @@ struct OllamaModelsTabView: View {
             LazyVStack(alignment: .leading, spacing: 0) {
                 if unifiedModels.isEmpty {
                     Text(isRefreshing ? "Loading models…" : "No models installed or loaded yet.")
-                        .font(.caption)
+                        .font(typo.body)
                         .foregroundStyle(.secondary)
-                        .padding(12)
+                        .padding(16)
                 } else if rows.isEmpty {
                     Text("No models match the current search or filter.")
-                        .font(.caption)
+                        .font(typo.body)
                         .foregroundStyle(.secondary)
-                        .padding(12)
+                        .padding(16)
                 } else {
                     ForEach(rows) { row in
                         modelRow(row)
@@ -447,67 +458,72 @@ struct OllamaModelsTabView: View {
         let isBusy = appState.isOllamaModelBusy(serviceId: service.id, model: actionName)
             || (row.loaded.map { appState.isOllamaModelBusy(serviceId: service.id, model: $0.name) } ?? false)
 
-        return HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
+        return HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
                     Text(row.name)
-                        .font(.system(.caption, design: .monospaced).weight(.semibold))
+                        .font(typo.monoRowTitle)
                         .lineLimit(1)
                         .textSelection(.enabled)
 
                     if row.isLoaded {
                         Text("Loaded")
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
+                            .font(typo.badge)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
                             .background(Capsule().fill(Color.green.opacity(0.18)))
                             .foregroundStyle(.green)
                     } else {
                         Text("Unloaded")
-                            .font(.system(size: 10, weight: .medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
+                            .font(typo.badge)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
                             .background(Capsule().fill(Color.secondary.opacity(0.14)))
                             .foregroundStyle(.secondary)
                     }
 
                     if let params = row.installed?.parameterSize, !params.isEmpty {
                         Text(params)
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(RoundedRectangle(cornerRadius: 3).fill(Color.secondary.opacity(0.14)))
+                            .font(typo.monoBadge)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.14)))
                             .foregroundStyle(.secondary)
                     }
 
                     if let quant = row.installed?.quantizationLevel, !quant.isEmpty {
                         Text(quant)
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(RoundedRectangle(cornerRadius: 3).strokeBorder(Color.secondary.opacity(0.28)))
+                            .font(typo.monoBadge)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.secondary.opacity(0.28)))
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     if let installed = row.installed {
                         Text("Disk \(Self.formatBytes(installed.sizeBytes))")
-                            .font(.caption2)
+                            .font(typo.secondary)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                     }
                     if let loaded = row.loaded {
                         let ramBytes = max(0, loaded.sizeBytes - loaded.sizeVramBytes)
                         Text("\(Self.formatBytes(loaded.sizeBytes)) loaded · \(Self.formatBytes(loaded.sizeVramBytes)) VRAM\(ramBytes > 0 ? " · \(Self.formatBytes(ramBytes)) RAM" : "")")
-                            .font(.caption2)
+                            .font(typo.secondary)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
+                        if let expiresAt = loaded.expiresAt, !expiresAt.isEmpty {
+                            Text("evicts \(Self.formatModified(expiresAt))")
+                                .font(typo.secondary)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     if let modifiedAt = row.installed?.modifiedAt, !modifiedAt.isEmpty {
                         Text(Self.formatModified(modifiedAt))
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .font(typo.secondary)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -519,26 +535,31 @@ struct OllamaModelsTabView: View {
             }
 
             Button {
-                let command = "ollama run \(row.name)"
+                let executable = service.spec.ollamaSpec?.executablePath ?? "ollama"
+                let hostPrefix = isDefaultOllamaEndpoint ? "" : "OLLAMA_HOST=\(serverBaseURL) "
+                let command = "\(hostPrefix)\(executable) run \(row.name)"
                 copyToPasteboard(command, toast: "Copied \(command)")
             } label: {
                 Image(systemName: "doc.on.doc")
-                    .font(.caption2)
+                    .font(typo.secondary)
+                    .frame(minWidth: 24, minHeight: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
-            .help("Copy `ollama run \(row.name)`")
+            .help("Copy ollama run command for \(row.name)")
+            .accessibilityLabel("Copy run command for \(row.name)")
 
             if let loaded = row.loaded {
                 Button("Unload") {
                     Task { await appState.unloadOllamaModel(serviceId: service.id, model: loaded.name) }
                 }
-                .controlSize(.mini)
+                .controlSize(typo.secondaryControlSize)
                 .disabled(isBusy)
             } else if let installed = row.installed {
                 Button("Load") {
                     Task { await appState.loadOllamaModel(serviceId: service.id, model: installed.name) }
                 }
-                .controlSize(.mini)
+                .controlSize(typo.secondaryControlSize)
                 .disabled(isBusy)
             }
 
@@ -546,44 +567,45 @@ struct OllamaModelsTabView: View {
                 Button("Delete", role: .destructive) {
                     modelPendingDeletion = installed.name
                 }
-                .controlSize(.mini)
+                .controlSize(typo.secondaryControlSize)
                 .foregroundStyle(.red)
                 .disabled(isBusy)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
     private func ollamaPullRow(_ pull: OllamaPullProgressEvent) -> some View {
         let hasError = !(pull.error ?? "").isEmpty
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
                 if hasError {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red)
-                        .font(.caption2)
+                        .font(typo.secondary)
                 } else if pull.done {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                        .font(.caption2)
+                        .font(typo.secondary)
                 } else {
-                    ProgressView().controlSize(.mini)
+                    ProgressView().controlSize(.small)
                 }
 
                 Text(pull.model)
-                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .font(typo.monoBodyMedium)
                 Text(hasError ? (pull.error ?? "Pull failed") : pull.status)
-                    .font(.caption2)
+                    .font(typo.secondary)
                     .foregroundStyle(hasError ? Color.red : Color.secondary)
                     .lineLimit(1)
 
                 Spacer()
 
                 if let total = pull.totalBytes, total > 0 {
-                    let completed = pull.completedBytes ?? 0
-                    Text("\(Self.formatBytes(completed)) / \(Self.formatBytes(total))")
-                        .font(.system(size: 10, design: .monospaced))
+                    let completed = min(max(0, pull.completedBytes ?? 0), total)
+                    let percent = Int((Double(completed) / Double(total) * 100.0).rounded())
+                    Text("\(percent)% · \(Self.formatBytes(completed)) / \(Self.formatBytes(total))")
+                        .font(typo.monoSecondary)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                 }
@@ -593,9 +615,12 @@ struct OllamaModelsTabView: View {
                         appState.dismissPullStatus(serviceId: service.id, model: pull.model)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.caption2)
+                            .font(typo.secondary)
+                            .frame(minWidth: 24, minHeight: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Dismiss pull status")
                 }
             }
 
@@ -610,9 +635,9 @@ struct OllamaModelsTabView: View {
                 }
             }
         }
-        .padding(8)
+        .padding(10)
         .background(
-            RoundedRectangle(cornerRadius: 6)
+            RoundedRectangle(cornerRadius: 7)
                 .fill(hasError ? Color.red.opacity(0.08) : Color.secondary.opacity(0.08))
         )
     }
@@ -620,10 +645,7 @@ struct OllamaModelsTabView: View {
     private func fetchIfUncached() {
         guard isRunning else { return }
         guard appState.ollamaModelsUpdatedAt[service.id] == nil, !isRefreshing else { return }
-        Task {
-            await appState.loadOllamaModels(serviceId: service.id)
-            await appState.refreshInstalledOllamaModels(serviceId: service.id)
-        }
+        Task { await appState.refreshAllOllamaModels(serviceId: service.id) }
     }
 
     private func copyToPasteboard(_ text: String, toast: String) {

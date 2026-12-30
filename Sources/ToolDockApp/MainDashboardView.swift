@@ -4,36 +4,44 @@ import ToolDockCore
 
 struct MainDashboardView: View {
     @EnvironmentObject private var appState: AppState
-    @Environment(\.openWindow) private var openWindow
+    @Environment(\.desktopTypography) private var typo
     @State private var showStopPodmanConfirmation = false
+    @State private var servicePendingRemoval: ServiceDefinition?
 
     var body: some View {
         NavigationSplitView {
             sidebar
-                .navigationSplitViewColumnWidth(min: 280, ideal: 310, max: 380)
+                .navigationSplitViewColumnWidth(min: 300, ideal: 340, max: 460)
         } detail: {
             VStack(spacing: 0) {
                 if let errorBanner = appState.errorBanner {
-                    errorNotice(errorBanner)
+                    DesktopErrorBanner(message: errorBanner) {
+                        appState.errorBanner = nil
+                    }
+                    Divider()
                 }
 
                 if let service = appState.selectedService {
-                    ServiceDetailView(service: service, state: appState.state(for: service.id))
+                    ServiceDetailView(service: service, state: appState.state(for: service.id), inInspector: false)
                 } else {
                     ServiceDetailEmptyStateView(hasServices: !appState.services.isEmpty) {
-                        appState.openAddSheet()
+                        appState.openAddSheet(inInspector: false)
                     }
                 }
             }
+            .overlay(alignment: .bottomTrailing) {
+                DesktopToastOverlay(message: appState.toastMessage)
+            }
         }
+        .desktopTypographyRoot()
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
-                    appState.openAddSheet()
+                    appState.openAddSheet(inInspector: false)
                 } label: {
                     Label("Add Tool", systemImage: "plus")
                 }
-                .help("Onboard a new local service")
+                .help("Onboard a new local service (⌘N)")
 
                 Button {
                     Task { await appState.startAll() }
@@ -58,16 +66,15 @@ struct MainDashboardView: View {
                 }
                 .help("Refresh service status from tooldockd")
 
-                Button {
-                    openWindow(id: "settings")
-                    NSApp.activate(ignoringOtherApps: true)
-                } label: {
+                TextSizeToolbarMenu()
+
+                SettingsLink {
                     Label("Settings", systemImage: "gearshape")
                 }
-                .help("Open ToolDock Settings")
+                .help("Open ToolDock Settings (⌘,)")
             }
         }
-        .sheet(isPresented: $appState.showOnboardingSheet) {
+        .sheet(isPresented: $appState.mainOnboardingSheetPresented) {
             OnboardingSheetView(editingService: appState.editingService)
                 .environmentObject(appState)
         }
@@ -83,6 +90,26 @@ struct MainDashboardView: View {
         } message: {
             Text("Stopping the Podman machine stops all running containers inside the VM, including any not managed by ToolDock.")
         }
+        .confirmationDialog(
+            "Remove \(servicePendingRemoval?.name ?? "service")?",
+            isPresented: Binding(
+                get: { servicePendingRemoval != nil },
+                set: { if !$0 { servicePendingRemoval = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("Remove Service", role: .destructive) {
+                if let svc = servicePendingRemoval {
+                    servicePendingRemoval = nil
+                    Task { await appState.removeService(id: svc.id) }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                servicePendingRemoval = nil
+            }
+        } message: {
+            Text("If running, ToolDock will stop the service before removing it from services.json.")
+        }
         .onAppear {
             appState.start()
             Task { await appState.refreshServices() }
@@ -92,7 +119,10 @@ struct MainDashboardView: View {
     private var sidebar: some View {
         VStack(spacing: 0) {
             if !appState.isConnectedToDaemon || appState.daemonStatusMessage != nil {
-                daemonBanner
+                DesktopDaemonBanner(message: appState.daemonStatusMessage ?? "Connecting to tooldockd…") {
+                    Task { await appState.refreshServices() }
+                }
+                Divider()
             }
 
             sidebarHeader
@@ -105,59 +135,16 @@ struct MainDashboardView: View {
         }
     }
 
-    private var daemonBanner: some View {
-        HStack(spacing: 8) {
-            Circle()
-                .fill(Color.orange)
-                .frame(width: 7, height: 7)
-            Text(appState.daemonStatusMessage ?? "Connecting to tooldockd…")
-                .font(.caption2)
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-            Spacer()
-            Button("Retry") {
-                Task { await appState.refreshServices() }
-            }
-            .buttonStyle(.borderless)
-            .font(.caption2.weight(.semibold))
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(Color.orange.opacity(0.14))
-    }
-
-    private func errorNotice(_ message: String) -> some View {
-        HStack(spacing: 6) {
-            Image(systemName: "exclamationmark.circle.fill")
-                .foregroundStyle(.red)
-                .font(.caption)
-            Text(message)
-                .font(.caption)
-                .lineLimit(2)
-            Spacer()
-            Button {
-                appState.errorBanner = nil
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.caption2)
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(Color.red.opacity(0.12))
-    }
-
     private var sidebarHeader: some View {
         HStack(spacing: 8) {
             Text("ToolDock")
-                .font(.headline)
+                .font(typo.title)
 
             Text("\(appState.runningCount)/\(appState.totalCount) running")
-                .font(.system(.caption2, design: .monospaced))
+                .font(typo.monoBadge)
                 .monospacedDigit()
-                .padding(.horizontal, 7)
-                .padding(.vertical, 2)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
                 .background(Capsule().fill(Color.secondary.opacity(0.16)))
 
             Spacer(minLength: 4)
@@ -178,13 +165,13 @@ struct MainDashboardView: View {
                         Text("VM is \(vmState.rawValue)…")
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Circle().fill(color).frame(width: 6, height: 6)
+                    HStack(spacing: 5) {
+                        Circle().fill(color).frame(width: 7, height: 7)
                         Text("VM: \(vmState.rawValue)")
-                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .font(typo.monoBadge)
                     }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
                     .background(Capsule().strokeBorder(color.opacity(0.45)))
                 }
                 .menuStyle(.borderlessButton)
@@ -193,34 +180,37 @@ struct MainDashboardView: View {
                 .help("Podman Machine controls")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
     }
 
     private var searchAndFilters: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 6) {
+        VStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
-                    .font(.caption)
+                    .font(typo.secondary)
                 TextField("Filter services or commands…", text: $appState.searchQuery)
                     .textFieldStyle(.plain)
-                    .font(.caption)
+                    .font(typo.body)
                 if !appState.searchQuery.isEmpty {
                     Button {
                         appState.searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
-                            .font(.caption)
+                            .font(typo.secondary)
+                            .frame(minWidth: 24, minHeight: 24)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Clear search")
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .textBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.secondary.opacity(0.25)))
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
@@ -230,87 +220,154 @@ struct MainDashboardView: View {
                             appState.filterMode = mode
                         } label: {
                             Text(mode.rawValue)
-                                .font(.caption2.weight(.medium))
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
+                                .font(typo.badge)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
                                 .background(
                                     Capsule().fill(isActive ? Color.accentColor : Color.secondary.opacity(0.14))
                                 )
                                 .foregroundStyle(isActive ? Color.white : Color.primary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityAddTraits(isActive ? .isSelected : [])
                     }
                 }
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(Color.secondary.opacity(0.04))
     }
 
     private var serviceList: some View {
         Group {
             if appState.filteredServices.isEmpty {
-                VStack(spacing: 8) {
+                VStack(spacing: 12) {
                     Spacer()
                     Text(appState.services.isEmpty ? "No services configured yet." : "No services match the current filter.")
-                        .font(.caption)
+                        .font(typo.body)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                     if appState.services.isEmpty {
                         Button("+ Add Tool") {
-                            appState.openAddSheet()
+                            appState.openAddSheet(inInspector: false)
                         }
-                        .controlSize(.small)
+                        .controlSize(typo.primaryControlSize)
+                    } else if !appState.searchQuery.isEmpty || appState.filterMode != .all {
+                        Button("Clear Filter") {
+                            appState.searchQuery = ""
+                            appState.filterMode = .all
+                        }
+                        .controlSize(typo.secondaryControlSize)
                     }
                     Spacer()
                 }
-                .padding(16)
+                .padding(20)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(appState.filteredServices, id: \.id) { service in
-                            DashboardServiceRowView(
-                                service: service,
-                                state: appState.state(for: service.id),
-                                summary: appState.summaryText(for: service),
-                                isSelected: appState.selectedService?.id == service.id,
-                                onSelect: {
-                                    appState.selectedServiceId = service.id
-                                },
-                                onToggle: { _ in
-                                    Task { await appState.toggleService(id: service.id) }
-                                }
-                            )
-                            Divider()
+                List(selection: $appState.selectedServiceId) {
+                    ForEach(appState.filteredServices, id: \.id) { service in
+                        let st = appState.state(for: service.id)
+                        DashboardServiceRowView(
+                            service: service,
+                            state: st,
+                            summary: appState.summaryText(for: service),
+                            onToggle: { _ in
+                                Task { await appState.toggleService(id: service.id) }
+                            }
+                        )
+                        .tag(service.id)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6))
+                        .contextMenu {
+                            serviceContextMenu(for: service, state: st)
                         }
                     }
                 }
+                .listStyle(.inset)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func serviceContextMenu(for service: ServiceDefinition, state: ServiceState) -> some View {
+        if state.status == .running {
+            Button("Stop") {
+                Task { await appState.stopService(id: service.id) }
+            }
+            .disabled(state.external)
+        } else {
+            Button("Start") {
+                Task { await appState.startService(id: service.id) }
+            }
+            .disabled(state.external || state.status.isTransitional)
+        }
+
+        Button("Restart") {
+            Task { await appState.restartService(id: service.id) }
+        }
+        .disabled(state.external || state.status.isTransitional)
+
+        if let port = service.port {
+            Button("Open :\(port)") {
+                if let url = URL(string: "http://localhost:\(port)") {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+        }
+
+        if case let .command(spec) = service.spec {
+            Divider()
+            Button("Open in Finder") {
+                if !TerminalLauncher.openInFinder(cwd: spec.cwd) {
+                    appState.errorBanner = "Directory does not exist: \(ToolDockPaths.expandTilde(in: spec.cwd))"
+                }
+            }
+            .disabled(!TerminalLauncher.directoryExists(cwd: spec.cwd))
+
+            Button("Open in Terminal") {
+                if !TerminalLauncher.openInTerminal(cwd: spec.cwd) {
+                    appState.errorBanner = "Unable to open working directory in Terminal"
+                }
+            }
+            .disabled(!TerminalLauncher.directoryExists(cwd: spec.cwd))
+
+            Button("Copy Command") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(appState.summaryText(for: service), forType: .string)
+                appState.showToast("Copied command")
+            }
+        }
+
+        Divider()
+
+        Button("Edit…") {
+            appState.openEditSheet(for: service, inInspector: false)
+        }
+
+        Button("Remove…", role: .destructive) {
+            servicePendingRemoval = service
         }
     }
 
     private var sidebarFooter: some View {
         HStack {
             Text(appState.toastMessage ?? "\(appState.autoStartCount) auto-start on login")
-                .font(.caption2)
+                .font(typo.secondary)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer()
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .background(Color.secondary.opacity(0.05))
     }
 }
 
 private struct DashboardServiceRowView: View {
+    @Environment(\.desktopTypography) private var typo
     let service: ServiceDefinition
     let state: ServiceState
     let summary: String
-    let isSelected: Bool
-    let onSelect: () -> Void
     let onToggle: (Bool) -> Void
 
     private var isRunning: Bool { state.status == .running }
@@ -325,87 +382,88 @@ private struct DashboardServiceRowView: View {
 
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
-            HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: 9) {
                 Circle()
                     .fill(ServiceStatusStyle.color(state.status))
-                    .frame(width: 8, height: 8)
-                    .padding(.top, 4)
+                    .frame(width: 9, height: 9)
+                    .padding(.top, 5)
+                    .accessibilityLabel(state.status.rawValue.capitalized)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 5) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
                         Text(service.name)
-                            .font(.subheadline.weight(.semibold))
+                            .font(typo.rowTitle)
                             .lineLimit(1)
 
                         Text(typeLabel)
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(RoundedRectangle(cornerRadius: 3).fill(Color.secondary.opacity(0.14)))
+                            .font(typo.monoBadge)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.14)))
                             .foregroundStyle(.secondary)
 
                         if service.autoStart {
                             Text("Auto")
-                                .font(.system(size: 9, weight: .medium))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(RoundedRectangle(cornerRadius: 3).strokeBorder(Color.secondary.opacity(0.3)))
+                                .font(typo.badge)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.secondary.opacity(0.3)))
                                 .foregroundStyle(.secondary)
                         }
 
                         if state.external {
                             Text("External")
-                                .font(.system(size: 9, weight: .medium))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(RoundedRectangle(cornerRadius: 3).fill(Color.blue.opacity(0.16)))
+                                .font(typo.badge)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(RoundedRectangle(cornerRadius: 4).fill(Color.blue.opacity(0.16)))
                                 .foregroundStyle(.blue)
                         }
 
                         if state.restartRequired {
                             Text("Restart")
-                                .font(.system(size: 9, weight: .medium))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(RoundedRectangle(cornerRadius: 3).fill(Color.orange.opacity(0.18)))
+                                .font(typo.badge)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(RoundedRectangle(cornerRadius: 4).fill(Color.orange.opacity(0.18)))
                                 .foregroundStyle(.orange)
                         }
 
                         if state.status == .error {
                             Text("Error")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(typo.badge)
                                 .foregroundStyle(.red)
                         }
                     }
 
                     HStack(spacing: 6) {
                         Text(summary)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(typo.monoSecondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                         if let port = service.port {
                             Text(":\(port)")
-                                .font(.system(size: 11, design: .monospaced))
+                                .font(typo.monoSecondaryMedium)
                                 .foregroundStyle(Color.accentColor)
                         }
                     }
 
                     if isRunning, let pid = state.pid {
-                        Text("PID \(pid) · up \(UptimeFormatter.format(startedAtISO: state.startedAt))")
-                            .font(.system(size: 10, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                        TimelineView(.periodic(from: .now, by: 15)) { _ in
+                            Text("PID \(pid) · up \(UptimeFormatter.format(startedAtISO: state.startedAt))")
+                                .font(typo.monoSecondary)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
                     } else if let detail = state.statusDetail, !detail.isEmpty {
                         Text(detail)
-                            .font(.caption2)
+                            .font(typo.secondary)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-            .onTapGesture(perform: onSelect)
 
             Toggle("", isOn: Binding(
                 get: { isRunning },
@@ -413,12 +471,12 @@ private struct DashboardServiceRowView: View {
             ))
             .toggleStyle(.switch)
             .labelsHidden()
-            .controlSize(.small)
+            .controlSize(typo.secondaryControlSize)
             .disabled(state.external || state.status.isTransitional)
             .help(state.external ? "Managed externally — stop via Ollama.app or brew services" : "Toggle \(service.name)")
+            .accessibilityLabel("Toggle \(service.name)")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 7)
     }
 }

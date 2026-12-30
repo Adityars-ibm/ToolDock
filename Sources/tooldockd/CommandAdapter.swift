@@ -36,6 +36,11 @@ public actor CommandAdapter: CommandAdapterProtocol {
             return _finished
         }
 
+        var exitState: ServiceState? {
+            lock.lock(); defer { lock.unlock() }
+            return _exitState
+        }
+
         func markIntentionalStop() {
             lock.lock()
             _intentionalStop = true
@@ -119,6 +124,55 @@ public actor CommandAdapter: CommandAdapterProtocol {
             )
         }
 
+        if spec.envFile != nil && spec.trimmedEnvFile == nil {
+            let message = "Command service '\(service.id)' envFile must not be empty when set"
+            let errState = ServiceState(
+                serviceId: service.id,
+                status: .error,
+                errorMessage: message
+            )
+            lastStates[service.id] = errState
+            throw IPCErrorPayload(code: .validation, message: message)
+        }
+
+        if !spec.env.isEmpty && spec.hasEnvFile {
+            let message = "Command service '\(service.id)' cannot set both inline env and envFile"
+            let errState = ServiceState(
+                serviceId: service.id,
+                status: .error,
+                errorMessage: message
+            )
+            lastStates[service.id] = errState
+            throw IPCErrorPayload(code: .validation, message: message)
+        }
+
+        let overrides: [String: String]
+        if let envFile = spec.trimmedEnvFile {
+            let envFilePath = ToolDockPaths.resolveEnvFilePath(
+                envFile,
+                cwd: spec.cwd,
+                homeDirectory: homeDirectory
+            )
+            do {
+                overrides = try DotEnvLoader.loadAndParse(
+                    path: envFilePath,
+                    displayPath: envFile
+                )
+            } catch let error as DotEnvError {
+                let errState = ServiceState(
+                    serviceId: service.id,
+                    status: .error,
+                    errorMessage: error.localizedDescription
+                )
+                lastStates[service.id] = errState
+                throw IPCErrorPayload(code: .validation, message: error.localizedDescription)
+            }
+        } else {
+            overrides = spec.env
+        }
+
+        let env = shellEnv.mergedEnvironment(overrides: overrides)
+
         let executable: String
         let args: [String]
         if let shellCommand = spec.shellCommand {
@@ -126,16 +180,19 @@ public actor CommandAdapter: CommandAdapterProtocol {
             executable = "/bin/zsh"
             args = ["-lc", shellCommand]
         } else if let rawExecutable = spec.executable {
-            guard let resolved = shellEnv.resolveExecutable(rawExecutable) else {
+            let pathOverride = overrides["PATH"]
+            guard let resolved = shellEnv.resolveExecutable(rawExecutable, pathOverride: pathOverride) else {
+                let note = pathOverride != nil ? " (using overridden PATH)" : ""
+                let message = "Executable not found in PATH: \(rawExecutable)\(note)"
                 let errState = ServiceState(
                     serviceId: service.id,
                     status: .error,
-                    errorMessage: "Executable not found in PATH: \(rawExecutable)"
+                    errorMessage: message
                 )
                 lastStates[service.id] = errState
                 throw IPCErrorPayload(
                     code: .adapterUnavailable,
-                    message: "Executable not found in PATH: \(rawExecutable)"
+                    message: message
                 )
             }
             executable = resolved
@@ -148,7 +205,6 @@ public actor CommandAdapter: CommandAdapterProtocol {
         }
 
         let expandedCwd = ToolDockPaths.expandTilde(in: spec.cwd, homeDirectory: homeDirectory)
-        let env = shellEnv.mergedEnvironment(overrides: spec.env)
 
         let spawned: SpawnedProcess
         do {
@@ -202,6 +258,9 @@ public actor CommandAdapter: CommandAdapterProtocol {
         startPipeReader(fd: spawned.stderrFD, stream: .stderr, managed: managed, buffer: buffer)
         startExitWaiter(managed: managed)
 
+        if let exitState = managed.exitState {
+            return exitState
+        }
         return runningState
     }
 

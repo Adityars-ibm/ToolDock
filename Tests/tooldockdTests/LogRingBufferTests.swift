@@ -119,4 +119,34 @@ struct LogRingBufferTests {
         #expect(splitter.flush() == "tail")
         #expect(splitter.flush() == nil)
     }
+
+    @Test("Re-subscribing with the same UUID does not let the old stream termination evict the new subscriber")
+    func resubscribeSameIDPreservesNewSubscriber() async {
+        let buffer = LogRingBuffer(serviceId: "resub")
+        let id = UUID()
+
+        let (_, firstStream) = await buffer.subscribe(id: id)
+        let (_, secondStream) = await buffer.subscribe(id: id)
+
+        let firstTask = Task { () -> [String] in
+            var out: [String] = []
+            for await entry in firstStream { out.append(entry.text) }
+            return out
+        }
+        let secondTask = Task { () -> [String] in
+            var out: [String] = []
+            for await entry in secondStream { out.append(entry.text) }
+            return out
+        }
+
+        // Let the first stream's async `onTermination` task run before appending live lines.
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        await buffer.append(stream: .stdout, text: "after-resub")
+        await buffer.removeAllSubscribers()
+
+        let firstReceived = await firstTask.value
+        let secondReceived = await secondTask.value
+        #expect(firstReceived.isEmpty)
+        #expect(secondReceived == ["after-resub"])
+    }
 }

@@ -83,6 +83,7 @@ public actor Supervisor {
     private let reconcileInterval: TimeInterval
     private let daemonStartupTvSec: UInt64
     private let commandLaunchSemaphore: AsyncSemaphore
+    private let configMutationSemaphore = AsyncSemaphore(limit: 1)
 
     private let bootTimeProvider: @Sendable () -> UInt64?
     private let pidsInGroupProvider: @Sendable (Int32) -> [Int32]
@@ -352,6 +353,12 @@ public actor Supervisor {
 
     // 2. add_service
     public func addService(_ request: AddServiceRequest) async throws -> AddServiceResponse {
+        try await configMutationSemaphore.withPermit {
+            try await self.addServiceUnlocked(request)
+        }
+    }
+
+    private func addServiceUnlocked(_ request: AddServiceRequest) async throws -> AddServiceResponse {
         let existingIDs = Set(config.services.map(\.id))
         let definition: ServiceDefinition
         do {
@@ -364,6 +371,7 @@ public actor Supervisor {
         } catch let error as ValidationError {
             throw IPCErrorPayload(code: .validation, message: error.localizedDescription)
         }
+        try validateCommandEnvFileIfNeeded(for: definition)
 
         var updatedConfig = config
         updatedConfig.services.append(definition)
@@ -379,8 +387,32 @@ public actor Supervisor {
         return AddServiceResponse(service: definition, state: initialState)
     }
 
+    private func validateCommandEnvFileIfNeeded(for service: ServiceDefinition) throws {
+        guard checkWorkingDirectoryExists,
+              case .command(let spec) = service.spec,
+              let envFile = spec.trimmedEnvFile else {
+            return
+        }
+        let path = ToolDockPaths.resolveEnvFilePath(
+            envFile,
+            cwd: spec.cwd,
+            homeDirectory: homeDirectory
+        )
+        do {
+            _ = try DotEnvLoader.loadAndParse(path: path, displayPath: envFile)
+        } catch let error as DotEnvError {
+            throw IPCErrorPayload(code: .validation, message: error.localizedDescription)
+        }
+    }
+
     // 3. update_service
     public func updateService(_ request: UpdateServiceRequest) async throws -> UpdateServiceResponse {
+        try await configMutationSemaphore.withPermit {
+            try await self.updateServiceUnlocked(request)
+        }
+    }
+
+    private func updateServiceUnlocked(_ request: UpdateServiceRequest) async throws -> UpdateServiceResponse {
         guard let index = config.services.firstIndex(where: { $0.id == request.service.id }) else {
             throw IPCErrorPayload(code: .notFound, message: "Service '\(request.service.id)' not found")
         }
@@ -395,6 +427,7 @@ public actor Supervisor {
         } catch let error as ValidationError {
             throw IPCErrorPayload(code: .validation, message: error.localizedDescription)
         }
+        try validateCommandEnvFileIfNeeded(for: normalized)
 
         var updatedConfig = config
         updatedConfig.services[index] = normalized
@@ -419,7 +452,7 @@ public actor Supervisor {
 
     // 4. remove_service
     public func removeService(serviceId: String) async throws -> RemoveServiceResponse {
-        guard let index = config.services.firstIndex(where: { $0.id == serviceId }) else {
+        guard let service = service(withId: serviceId) else {
             throw IPCErrorPayload(code: .notFound, message: "Service '\(serviceId)' not found")
         }
         guard !activeOperations.contains(serviceId) else {
@@ -429,7 +462,6 @@ public actor Supervisor {
             )
         }
 
-        let service = config.services[index]
         let currentState = states[serviceId] ?? .stopped(serviceId: serviceId)
 
         activeOperations.insert(serviceId)
@@ -465,20 +497,32 @@ public actor Supervisor {
             await buffer.removeAllSubscribers()
         }
 
-        var updatedConfig = config
-        updatedConfig.services.remove(at: index)
-        try await configStore.saveConfig(updatedConfig)
-        config = updatedConfig
-        states.removeValue(forKey: serviceId)
-        runtimeRecords.removeValue(forKey: serviceId)
-        persistRuntimeState()
+        try await configMutationSemaphore.withPermit {
+            try await self.removeServiceConfigUnlocked(serviceId: serviceId)
+        }
 
         await writeWidgetSnapshot()
         return RemoveServiceResponse(removed: true)
     }
 
+    private func removeServiceConfigUnlocked(serviceId: String) async throws {
+        guard let currentIndex = config.services.firstIndex(where: { $0.id == serviceId }) else {
+            throw IPCErrorPayload(code: .notFound, message: "Service '\(serviceId)' not found")
+        }
+        var updatedConfig = config
+        updatedConfig.services.remove(at: currentIndex)
+        try await configStore.saveConfig(updatedConfig)
+        config = updatedConfig
+        states.removeValue(forKey: serviceId)
+        runtimeRecords.removeValue(forKey: serviceId)
+        persistRuntimeState()
+    }
+
     // 5. start_service (non-blocking)
     public func startService(serviceId: String) throws -> ServiceStateResponse {
+        guard !isShuttingDown else {
+            throw IPCErrorPayload(code: .internal, message: "tooldockd is shutting down")
+        }
         guard let service = service(withId: serviceId) else {
             throw IPCErrorPayload(code: .notFound, message: "Service '\(serviceId)' not found")
         }
@@ -511,14 +555,26 @@ public actor Supervisor {
 
     private func executeStart(service: ServiceDefinition) async {
         defer { activeOperations.remove(service.id) }
+        guard !isShuttingDown else {
+            let stopped = ServiceState.stopped(serviceId: service.id)
+            states[service.id] = stopped
+            return
+        }
 
-        let resultState: ServiceState
+        var resultState: ServiceState
         do {
             switch service.type {
             case .command:
                 // Shared 5-launch concurrency semaphore gates ALL command starts (auto-start + start_service).
                 resultState = try await commandLaunchSemaphore.withPermit {
-                    try await self.commandAdapter.start(service: service)
+                    try await self.startCommandIfActive(service: service)
+                }
+                // Guard against an immediate crash completing while unwinding the semaphore permit.
+                if resultState.status == .running {
+                    let latest = await commandAdapter.inspect(service: service)
+                    if latest.status == .error || latest.status == .stopped {
+                        resultState = latest
+                    }
                 }
             case .podman:
                 resultState = try await podmanAdapter.start(service: service)
@@ -605,6 +661,9 @@ public actor Supervisor {
 
     // 7. restart_service (non-blocking)
     public func restartService(serviceId: String) throws -> ServiceStateResponse {
+        guard !isShuttingDown else {
+            throw IPCErrorPayload(code: .internal, message: "tooldockd is shutting down")
+        }
         guard let service = service(withId: serviceId) else {
             throw IPCErrorPayload(code: .notFound, message: "Service '\(serviceId)' not found")
         }
@@ -643,13 +702,23 @@ public actor Supervisor {
 
     private func executeRestart(service: ServiceDefinition) async {
         defer { activeOperations.remove(service.id) }
+        guard !isShuttingDown else {
+            states[service.id] = .stopped(serviceId: service.id)
+            return
+        }
 
-        let resultState: ServiceState
+        var resultState: ServiceState
         do {
             switch service.type {
             case .command:
                 resultState = try await commandLaunchSemaphore.withPermit {
-                    try await self.commandAdapter.restart(service: service)
+                    try await self.restartCommandIfActive(service: service)
+                }
+                if resultState.status == .running {
+                    let latest = await commandAdapter.inspect(service: service)
+                    if latest.status == .error || latest.status == .stopped {
+                        resultState = latest
+                    }
                 }
             case .podman:
                 resultState = try await podmanAdapter.restart(service: service)
@@ -908,6 +977,12 @@ public actor Supervisor {
 
     // 15. update_settings
     public func updateSettings(_ request: UpdateSettingsRequest) async throws -> SettingsResponse {
+        try await configMutationSemaphore.withPermit {
+            try await self.updateSettingsUnlocked(request)
+        }
+    }
+
+    private func updateSettingsUnlocked(_ request: UpdateSettingsRequest) async throws -> SettingsResponse {
         let trimmedMachine = request.settings.podmanMachineName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedMachine.isEmpty else {
             throw IPCErrorPayload(code: .validation, message: "podmanMachineName must not be empty")
@@ -993,6 +1068,11 @@ public actor Supervisor {
             }
         }
 
+        for service in config.services where service.type == .command || (service.type == .ollama && !(states[service.id]?.external ?? false)) {
+            states[service.id] = .stopped(serviceId: service.id)
+        }
+        await writeWidgetSnapshot()
+
         runtimeRecords.removeAll()
         let bootTime = bootTimeProvider() ?? 0
         try? await configStore.saveRuntimeState(RuntimeStateFile(bootTimeTvSec: bootTime, records: []))
@@ -1002,6 +1082,20 @@ public actor Supervisor {
 
     private func service(withId id: String) -> ServiceDefinition? {
         config.services.first(where: { $0.id == id })
+    }
+
+    private func startCommandIfActive(service: ServiceDefinition) async throws -> ServiceState {
+        guard !isShuttingDown else {
+            return .stopped(serviceId: service.id)
+        }
+        return try await commandAdapter.start(service: service)
+    }
+
+    private func restartCommandIfActive(service: ServiceDefinition) async throws -> ServiceState {
+        guard !isShuttingDown else {
+            return .stopped(serviceId: service.id)
+        }
+        return try await commandAdapter.restart(service: service)
     }
 
     private func adapter(for type: ServiceType) -> any ServiceAdapter {

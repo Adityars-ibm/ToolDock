@@ -226,6 +226,43 @@ public enum ToolDockValidator {
                 }
             }
 
+            if let envFile = spec.envFile {
+                if envFile.utf8.contains(0) {
+                    issues.append(ValidationIssue(
+                        field: "spec.envFile",
+                        message: "envFile must not contain NUL bytes"
+                    ))
+                } else if envFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    issues.append(ValidationIssue(
+                        field: "spec.envFile",
+                        message: "envFile must not be empty when set"
+                    ))
+                }
+            }
+
+            if !spec.env.isEmpty && spec.hasEnvFile {
+                issues.append(ValidationIssue(
+                    field: "spec",
+                    message: "env and envFile are mutually exclusive"
+                ))
+            }
+
+            for (offset, key) in spec.env.keys.sorted().enumerated() {
+                let index = offset + 1
+                if !DotEnvParser.isValidKey(key) {
+                    issues.append(ValidationIssue(
+                        field: "spec.env",
+                        message: "Inline env key #\(index) is invalid (must not contain '=', whitespace, or NUL)"
+                    ))
+                }
+                if let value = spec.env[key], value.utf8.contains(0) {
+                    issues.append(ValidationIssue(
+                        field: "spec.env",
+                        message: "Inline env value for entry #\(index) must not contain NUL bytes"
+                    ))
+                }
+            }
+
         case .podman(let spec):
             if spec.containerName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 issues.append(ValidationIssue(

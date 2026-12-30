@@ -4,6 +4,7 @@ import ToolDockCore
 
 struct ContainerOverviewTabView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.desktopTypography) private var typo
 
     let service: ServiceDefinition
     let state: ServiceState
@@ -37,7 +38,7 @@ struct ContainerOverviewTabView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 14) {
             freshnessBar
 
             if vmState != .running {
@@ -49,22 +50,23 @@ struct ContainerOverviewTabView: View {
 
                 if isInspecting && inspect == nil && inspectError == nil {
                     Spacer()
-                    VStack(spacing: 8) {
+                    VStack(spacing: 10) {
                         ProgressView().controlSize(.regular)
                         Text("Inspecting container…")
-                            .font(.caption)
+                            .font(typo.body)
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity)
                     Spacer()
                 } else if let inspect {
                     ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 16) {
                             metadataCard(inspect)
                             portsCard(inspect.ports)
                             mountsCard(inspect.mounts)
                         }
-                        .padding(.bottom, 4)
+                        .frame(maxWidth: 1080, alignment: .leading)
+                        .padding(.bottom, 8)
                     }
                 } else if !isInspecting && inspectError == nil {
                     containerMissingCard
@@ -73,7 +75,8 @@ struct ContainerOverviewTabView: View {
                 }
             }
         }
-        .padding(16)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {
             fetchIfUncached()
@@ -93,15 +96,15 @@ struct ContainerOverviewTabView: View {
     }
 
     private var freshnessBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Text("Container Overview")
-                .font(.caption.weight(.semibold))
+                .font(typo.bodySemibold)
 
             Spacer()
 
             if let updatedAt {
                 Text("Updated \(OllamaModelsTabView.formatClock(updatedAt))")
-                    .font(.system(.caption2, design: .monospaced))
+                    .font(typo.monoSecondary)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
@@ -116,7 +119,7 @@ struct ContainerOverviewTabView: View {
             } label: {
                 Label("Open Shell in Terminal", systemImage: "terminal")
             }
-            .controlSize(.small)
+            .controlSize(typo.secondaryControlSize)
             .disabled(!isContainerRunning || vmState != .running || containerName.isEmpty)
             .help(
                 isContainerRunning && vmState == .running
@@ -128,12 +131,12 @@ struct ContainerOverviewTabView: View {
                 Task { await appState.inspectContainer(serviceId: service.id) }
             } label: {
                 if isInspecting {
-                    ProgressView().controlSize(.mini)
+                    ProgressView().controlSize(.small)
                 } else {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
             }
-            .controlSize(.small)
+            .controlSize(typo.secondaryControlSize)
             .keyboardShortcut("r", modifiers: .command)
             .disabled(isInspecting || vmState != .running)
             .help("Refresh container metadata (⌘R)")
@@ -165,27 +168,27 @@ struct ContainerOverviewTabView: View {
             description = ""
         }
 
-        return VStack(spacing: 12) {
+        return VStack(spacing: 14) {
             Spacer()
-            VStack(spacing: 10) {
+            VStack(spacing: 12) {
                 Image(systemName: vmState.isTransitional ? "hourglass" : "shippingbox")
-                    .font(.system(size: 30))
+                    .font(typo.emptyIcon)
                     .foregroundStyle(color)
 
                 Text(title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(typo.title)
 
                 Text(description)
-                    .font(.caption)
+                    .font(typo.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 360)
+                    .frame(maxWidth: 460)
 
                 Button {
                     Task { await appState.startPodmanMachine() }
                 } label: {
                     if vmState.isTransitional {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             ProgressView().controlSize(.small)
                             Text(vmState == .starting ? "Starting…" : "Stopping…")
                         }
@@ -194,60 +197,63 @@ struct ContainerOverviewTabView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .controlSize(.small)
+                .controlSize(typo.primaryControlSize)
                 .disabled(vmState.isTransitional || vmState == .unavailable)
             }
-            .padding(24)
-            .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.06)))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.18)))
+            .padding(28)
+            .frame(maxWidth: 760)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.06)))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.secondary.opacity(0.18)))
             Spacer()
         }
+        .frame(maxWidth: .infinity)
     }
 
     private var containerMissingCard: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             Spacer()
-            VStack(spacing: 10) {
+            VStack(spacing: 12) {
                 Image(systemName: "questionmark.square.dashed")
-                    .font(.system(size: 30))
+                    .font(typo.emptyIcon)
                     .foregroundStyle(.secondary)
 
                 Text("Container Not Found in VM")
-                    .font(.subheadline.weight(.semibold))
+                    .font(typo.title)
 
                 Text("The Podman machine is running, but container '\(containerName)' was not found. It may have been removed outside ToolDock.")
-                    .font(.caption)
+                    .font(typo.body)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 380)
+                    .frame(maxWidth: 460)
 
                 Button("Refresh") {
                     Task { await appState.inspectContainer(serviceId: service.id) }
                 }
-                .controlSize(.small)
+                .controlSize(typo.primaryControlSize)
             }
-            .padding(24)
-            .frame(maxWidth: .infinity)
-            .background(RoundedRectangle(cornerRadius: 10).fill(Color.secondary.opacity(0.06)))
-            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.secondary.opacity(0.18)))
+            .padding(28)
+            .frame(maxWidth: 760)
+            .background(RoundedRectangle(cornerRadius: 12).fill(Color.secondary.opacity(0.06)))
+            .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.secondary.opacity(0.18)))
             Spacer()
         }
+        .frame(maxWidth: .infinity)
     }
 
     private func inlineErrorBanner(_ message: String) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(.orange)
-                .font(.caption2)
+                .font(typo.body)
             Text(message)
-                .font(.caption2)
-                .lineLimit(2)
+                .font(typo.secondary)
+                .lineLimit(3)
+                .textSelection(.enabled)
             Spacer()
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 6).fill(Color.orange.opacity(0.12)))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 7).fill(Color.orange.opacity(0.12)))
     }
 
     private func metadataCard(_ inspect: ContainerInspectInfo) -> some View {
@@ -255,10 +261,10 @@ struct ContainerOverviewTabView: View {
         let stateColor = containerStateColor(inspect.state)
 
         return cardContainer(title: "Metadata") {
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 labeledRow("Image") {
                     Text(inspect.image.isEmpty ? "—" : inspect.image)
-                        .font(.system(.caption, design: .monospaced))
+                        .font(typo.monoBody)
                         .textSelection(.enabled)
                         .lineLimit(2)
                 }
@@ -266,18 +272,19 @@ struct ContainerOverviewTabView: View {
                 Divider()
 
                 labeledRow("Container ID") {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Text(truncatedId.isEmpty ? "—" : truncatedId)
-                            .font(.system(.caption, design: .monospaced))
+                            .font(typo.monoBody)
                             .textSelection(.enabled)
                         if !inspect.containerId.isEmpty {
                             Button {
                                 copyToPasteboard(inspect.containerId, toast: "Copied full container ID")
                             } label: {
                                 Label("Copy Full ID", systemImage: "doc.on.doc")
-                                    .font(.caption2)
+                                    .font(typo.secondaryMedium)
                             }
                             .buttonStyle(.borderless)
+                            .frame(minHeight: 24)
                         }
                     }
                 }
@@ -285,12 +292,12 @@ struct ContainerOverviewTabView: View {
                 Divider()
 
                 labeledRow("State") {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 7) {
                         Circle()
                             .fill(stateColor)
-                            .frame(width: 7, height: 7)
+                            .frame(width: 8, height: 8)
                         Text(inspect.state.isEmpty ? "unknown" : inspect.state)
-                            .font(.system(.caption, design: .monospaced).weight(.medium))
+                            .font(typo.monoBodyMedium)
                             .foregroundStyle(stateColor)
                     }
                 }
@@ -302,10 +309,10 @@ struct ContainerOverviewTabView: View {
         cardContainer(title: "Port Mappings (\(ports.count))") {
             if ports.isEmpty {
                 Text("No exposed or published ports.")
-                    .font(.caption2)
+                    .font(typo.secondary)
                     .foregroundStyle(.secondary)
             } else {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(ports.enumerated()), id: \.offset) { index, mapping in
                         if index > 0 {
                             Divider()
@@ -323,34 +330,35 @@ struct ContainerOverviewTabView: View {
         let hostDescription: String = {
             if let hostPort = mapping.hostPort, !hostPort.isEmpty {
                 if let hostIp = mapping.hostIp, !hostIp.isEmpty {
-                    return "\(hostIp):\(hostPort)"
+                    let formattedHost = hostIp.contains(":") && !hostIp.hasPrefix("[") ? "[\(hostIp)]" : hostIp
+                    return "\(formattedHost):\(hostPort)"
                 }
                 return hostPort
             }
             return "not published"
         }()
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 10) {
             if let url, let hostPort = mapping.hostPort {
                 Link(destination: url) {
-                    HStack(spacing: 4) {
+                    HStack(spacing: 5) {
                         Text("http://localhost:\(hostPort)")
-                            .font(.system(.caption, design: .monospaced))
+                            .font(typo.monoBody)
                         Image(systemName: "arrow.up.right.square")
-                            .font(.caption2)
+                            .font(typo.secondary)
                     }
                 }
                 .help("Open \(url.absoluteString)")
                 Text("→")
-                    .font(.caption2)
+                    .font(typo.secondary)
                     .foregroundStyle(.secondary)
                 Text(target)
-                    .font(.system(.caption, design: .monospaced))
+                    .font(typo.monoBody)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             } else {
                 Text("\(hostDescription) → \(target)")
-                    .font(.system(.caption, design: .monospaced))
+                    .font(typo.monoBody)
                     .foregroundStyle(mapping.hostPort?.isEmpty == false ? Color.primary : Color.secondary)
                     .textSelection(.enabled)
             }
@@ -362,10 +370,13 @@ struct ContainerOverviewTabView: View {
                 copyToPasteboard(copyText, toast: "Copied \(copyText)")
             } label: {
                 Image(systemName: "doc.on.doc")
-                    .font(.caption2)
+                    .font(typo.secondary)
+                    .frame(minWidth: 24, minHeight: 24)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.borderless)
             .help("Copy port mapping")
+            .accessibilityLabel("Copy port mapping")
         }
     }
 
@@ -373,36 +384,48 @@ struct ContainerOverviewTabView: View {
         cardContainer(title: "Mounts (\(mounts.count))") {
             if mounts.isEmpty {
                 Text("No bind mounts or volumes.")
-                    .font(.caption2)
+                    .font(typo.secondary)
                     .foregroundStyle(.secondary)
             } else {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     ForEach(Array(mounts.enumerated()), id: \.offset) { index, mount in
                         if index > 0 {
                             Divider()
                         }
-                        HStack(alignment: .top, spacing: 8) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(mount.source) → \(mount.destination)")
-                                    .font(.system(.caption, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .lineLimit(3)
-                            }
+                        HStack(alignment: .center, spacing: 10) {
+                            Text("\(mount.source) → \(mount.destination)")
+                                .font(typo.monoBody)
+                                .textSelection(.enabled)
+                                .lineLimit(3)
                             Spacer()
+                            if mount.type.lowercased() == "bind",
+                               TerminalLauncher.directoryExists(cwd: mount.source) {
+                                Button {
+                                    _ = TerminalLauncher.openInFinder(cwd: mount.source)
+                                } label: {
+                                    Image(systemName: "folder")
+                                        .font(typo.secondary)
+                                        .frame(minWidth: 24, minHeight: 24)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .help("Reveal \(mount.source) in Finder")
+                                .accessibilityLabel("Reveal mount source in Finder")
+                            }
                             if !mount.type.isEmpty {
                                 Text(mount.type)
-                                    .font(.system(size: 9, weight: .medium, design: .monospaced))
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(RoundedRectangle(cornerRadius: 3).fill(Color.secondary.opacity(0.14)))
+                                    .font(typo.monoBadge)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(RoundedRectangle(cornerRadius: 4).fill(Color.secondary.opacity(0.14)))
                                     .foregroundStyle(.secondary)
                             }
                             Text(mount.rw ? "RW" : "RO")
-                                .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
+                                .font(typo.monoBadge)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
                                 .background(
-                                    RoundedRectangle(cornerRadius: 3)
+                                    RoundedRectangle(cornerRadius: 4)
                                         .fill(mount.rw ? Color.blue.opacity(0.14) : Color.orange.opacity(0.14))
                                 )
                                 .foregroundStyle(mount.rw ? .blue : .orange)
@@ -416,14 +439,14 @@ struct ContainerOverviewTabView: View {
     private func cardContainer<Content: View>(title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title)
-                .font(.system(size: 10, weight: .semibold))
+                .font(typo.sectionHeader)
                 .foregroundStyle(.secondary)
                 .textCase(.uppercase)
 
             VStack(alignment: .leading, spacing: 0) {
                 content()
             }
-            .padding(12)
+            .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.2)))
@@ -431,11 +454,11 @@ struct ContainerOverviewTabView: View {
     }
 
     private func labeledRow<Content: View>(_ label: String, @ViewBuilder value: () -> Content) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 12) {
+        HStack(alignment: .firstTextBaseline, spacing: 14) {
             Text(label)
-                .font(.caption2.weight(.medium))
+                .font(typo.secondaryMedium)
                 .foregroundStyle(.secondary)
-                .frame(width: 96, alignment: .leading)
+                .frame(width: round(124 * CGFloat(typo.effectiveScale)), alignment: .leading)
             value()
             Spacer(minLength: 0)
         }

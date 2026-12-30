@@ -7,6 +7,37 @@ import WidgetKit
 struct IdentifiedLogLine: Identifiable, Sendable, Equatable {
     let id: Int
     let entry: LogEntry
+    let formattedLocalTime: String
+    let displayText: String
+}
+
+private enum LogTextFormatter {
+    private static let ansiRegex = try? NSRegularExpression(pattern: "\\u{001B}\\[[0-9;?]*[A-Za-z]")
+
+    @MainActor
+    private static let localClockFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        formatter.timeZone = .current
+        return formatter
+    }()
+
+    @MainActor
+    static func localTime(from iso: String) -> String {
+        if let date = ISO8601Timestamp.date(from: iso) {
+            return localClockFormatter.string(from: date)
+        }
+        if let tRange = iso.range(of: "T") {
+            return String(iso[tRange.upperBound...].prefix(8))
+        }
+        return iso
+    }
+
+    static func stripANSI(_ text: String) -> String {
+        guard text.contains("\u{001B}"), let regex = ansiRegex else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        return regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+    }
 }
 
 enum ServiceFilterMode: String, CaseIterable, Identifiable {
@@ -60,8 +91,12 @@ final class AppState: ObservableObject {
     @Published var isPodmanMachineRunningForDiscovery = false
     @Published var isDiscoveringPodman = false
 
-    @Published var showOnboardingSheet = false
+    @Published var mainOnboardingSheetPresented = false
+    @Published var inspectorOnboardingSheetPresented = false
     @Published var editingService: ServiceDefinition?
+    @Published var inspectorTargetServiceId: String?
+    @Published var pendingOpenMainWindowForAdd = false
+    @Published var pendingReopenMainWindow = false
 
     @Published var mainAppLoginStatus: SMAppService.Status = .notRegistered
     @Published var daemonAgentStatus: SMAppService.Status = .notRegistered
@@ -148,7 +183,12 @@ final class AppState: ObservableObject {
 
     private func makeIdentifiedLogLine(_ entry: LogEntry) -> IdentifiedLogLine {
         nextLogLineId += 1
-        return IdentifiedLogLine(id: nextLogLineId, entry: entry)
+        return IdentifiedLogLine(
+            id: nextLogLineId,
+            entry: entry,
+            formattedLocalTime: LogTextFormatter.localTime(from: entry.timestamp),
+            displayText: LogTextFormatter.stripANSI(entry.text)
+        )
     }
 
     func state(for serviceId: String) -> ServiceState {
@@ -248,6 +288,16 @@ final class AppState: ObservableObject {
             for svcId in activeIds {
                 await subscribeLogs(serviceId: svcId)
             }
+        } else {
+            // Clear unfinished pull progress bars so they never spin indefinitely after disconnect.
+            for (svcId, pulls) in activePullsByService {
+                let remaining = pulls.filter { $0.value.done || !($0.value.error ?? "").isEmpty }
+                if remaining.isEmpty {
+                    activePullsByService.removeValue(forKey: svcId)
+                } else {
+                    activePullsByService[svcId] = remaining
+                }
+            }
         }
     }
 
@@ -260,15 +310,15 @@ final class AppState: ObservableObject {
                 WidgetCenter.shared.reloadAllTimelines()
                 let serviceType = services.first(where: { $0.id == updated.serviceId })?.type
                 if serviceType == .ollama {
-                    if updated.status == .running, updated.serviceId == selectedService?.id {
+                    if updated.status == .running,
+                       updated.serviceId == selectedService?.id || updated.serviceId == inspectorTargetServiceId {
                         let svcId = updated.serviceId
                         Task { [weak self] in
-                            guard let self else { return }
-                            await self.loadOllamaModels(serviceId: svcId)
-                            await self.refreshInstalledOllamaModels(serviceId: svcId)
+                            await self?.refreshAllOllamaModels(serviceId: svcId)
                         }
                     } else if updated.status == .stopped || updated.status == .error {
                         loadedModelsByService[updated.serviceId] = []
+                        ollamaModelsUpdatedAt.removeValue(forKey: updated.serviceId)
                     }
                 } else if serviceType == .podman {
                     containerInspectByService.removeValue(forKey: updated.serviceId)
@@ -293,7 +343,7 @@ final class AppState: ObservableObject {
                 containerInspectByService.removeAll()
                 containerInspectUpdatedAt.removeAll()
                 containerInspectError.removeAll()
-                if payload.state == .running && showOnboardingSheet {
+                if payload.state == .running && (mainOnboardingSheetPresented || inspectorOnboardingSheetPresented) {
                     Task { [weak self] in
                         await self?.discoverPodmanContainers()
                     }
@@ -317,9 +367,7 @@ final class AppState: ObservableObject {
                         let svcId = progress.serviceId
                         let modelName = progress.model
                         Task { [weak self] in
-                            guard let self else { return }
-                            await self.refreshInstalledOllamaModels(serviceId: svcId)
-                            await self.loadOllamaModels(serviceId: svcId)
+                            await self?.refreshAllOllamaModels(serviceId: svcId)
                         }
                         pullClearTasks[key] = Task { [weak self] in
                             try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -369,36 +417,61 @@ final class AppState: ObservableObject {
         }
     }
 
-    func startService(id: String) async {
-        guard let daemonClient else { return }
+    @discardableResult
+    func startService(id: String, clearErrorOnSuccess: Bool = true) async -> String? {
+        guard let daemonClient else { return "Daemon unavailable" }
+        let before = states[id]
         do {
             let response: ServiceStateResponse = try await daemonClient.send(
                 .startService,
                 payload: ServiceIDRequest(serviceId: id)
             )
-            states[id] = response.state
-            errorBanner = nil
+            let current = states[id]
+            // Guard against a fast push event (.running/.error) already superseding a transitional RPC reply.
+            if current == before || (!response.state.status.isTransitional) || (current?.status.isTransitional == true) {
+                states[id] = response.state
+            }
+            if clearErrorOnSuccess {
+                errorBanner = nil
+            }
+            return nil
         } catch {
-            errorBanner = "Failed to start \(nameForService(id)): \(error.localizedDescription)"
+            let msg = "Failed to start \(nameForService(id)): \(error.localizedDescription)"
+            if clearErrorOnSuccess {
+                errorBanner = msg
+            }
+            return msg
         }
     }
 
-    func stopService(id: String) async {
-        guard let daemonClient else { return }
+    @discardableResult
+    func stopService(id: String, clearErrorOnSuccess: Bool = true) async -> String? {
+        guard let daemonClient else { return "Daemon unavailable" }
         let current = state(for: id)
         if current.external {
             showToast("Managed externally — stop via Ollama.app or brew services")
-            return
+            return nil
         }
+        let before = states[id]
         do {
             let response: ServiceStateResponse = try await daemonClient.send(
                 .stopService,
                 payload: ServiceIDRequest(serviceId: id)
             )
-            states[id] = response.state
-            errorBanner = nil
+            let latest = states[id]
+            if latest == before || (!response.state.status.isTransitional) || (latest?.status.isTransitional == true) {
+                states[id] = response.state
+            }
+            if clearErrorOnSuccess {
+                errorBanner = nil
+            }
+            return nil
         } catch {
-            errorBanner = "Failed to stop \(nameForService(id)): \(error.localizedDescription)"
+            let msg = "Failed to stop \(nameForService(id)): \(error.localizedDescription)"
+            if clearErrorOnSuccess {
+                errorBanner = msg
+            }
+            return msg
         }
     }
 
@@ -409,12 +482,16 @@ final class AppState: ObservableObject {
             showToast("Managed externally — stop via Ollama.app or brew services")
             return
         }
+        let before = states[id]
         do {
             let response: ServiceStateResponse = try await daemonClient.send(
                 .restartService,
                 payload: ServiceIDRequest(serviceId: id)
             )
-            states[id] = response.state
+            let latest = states[id]
+            if latest == before || (!response.state.status.isTransitional) || (latest?.status.isTransitional == true) {
+                states[id] = response.state
+            }
             errorBanner = nil
             showToast("Restarting \(nameForService(id))")
         } catch {
@@ -429,10 +506,22 @@ final class AppState: ObservableObject {
             let status = state(for: $0.id).status
             return status == .stopped || status == .error
         }
-        await withTaskGroup(of: Void.self) { group in
+        let failures = await withTaskGroup(of: String?.self, returning: [String].self) { group in
             for service in targets {
-                group.addTask { await self.startService(id: service.id) }
+                group.addTask { await self.startService(id: service.id, clearErrorOnSuccess: false) }
             }
+            var collected: [String] = []
+            for await err in group {
+                if let err { collected.append(err) }
+            }
+            return collected
+        }
+        if failures.isEmpty {
+            errorBanner = nil
+        } else if failures.count == 1 {
+            errorBanner = failures[0]
+        } else {
+            errorBanner = "\(failures.count) services failed to start: \(failures.joined(separator: " · "))"
         }
     }
 
@@ -443,10 +532,22 @@ final class AppState: ObservableObject {
             let svcState = state(for: $0.id)
             return svcState.status == .running && !svcState.external
         }
-        await withTaskGroup(of: Void.self) { group in
+        let failures = await withTaskGroup(of: String?.self, returning: [String].self) { group in
             for service in targets {
-                group.addTask { await self.stopService(id: service.id) }
+                group.addTask { await self.stopService(id: service.id, clearErrorOnSuccess: false) }
             }
+            var collected: [String] = []
+            for await err in group {
+                if let err { collected.append(err) }
+            }
+            return collected
+        }
+        if failures.isEmpty {
+            errorBanner = nil
+        } else if failures.count == 1 {
+            errorBanner = failures[0]
+        } else {
+            errorBanner = "\(failures.count) services failed to stop: \(failures.joined(separator: " · "))"
         }
     }
 
@@ -579,24 +680,37 @@ final class AppState: ObservableObject {
     }
 
     func subscribeLogs(serviceId: String) async {
-        guard let daemonClient else { return }
+        guard let daemonClient, isConnectedToDaemon else { return }
         subscribedLogServiceIds.insert(serviceId)
         do {
             let response: SubscribeLogsResponse = try await daemonClient.sendOnStream(
                 .subscribeLogs,
                 payload: ServiceIDRequest(serviceId: serviceId)
             )
+            // If all owners unsubscribed while the RPC was in flight, clean up immediately.
+            guard logSubscriptionOwners.values.contains(serviceId) else {
+                await unsubscribeLogs(serviceId: serviceId)
+                return
+            }
             logsByService[serviceId] = response.entries.map { makeIdentifiedLogLine($0) }
             logRevisionByService[serviceId, default: 0] += 1
+        } catch is CancellationError {
+            subscribedLogServiceIds.remove(serviceId)
         } catch {
             subscribedLogServiceIds.remove(serviceId)
-            errorBanner = "Log stream error: \(error.localizedDescription)"
+            if isConnectedToDaemon {
+                errorBanner = "Log stream error: \(error.localizedDescription)"
+            }
         }
     }
 
     func unsubscribeLogs(serviceId: String) async {
         guard let daemonClient else { return }
         subscribedLogServiceIds.remove(serviceId)
+        if !logSubscriptionOwners.values.contains(serviceId) {
+            logsByService.removeValue(forKey: serviceId)
+            logRevisionByService.removeValue(forKey: serviceId)
+        }
         let _: UnsubscribeLogsResponse? = try? await daemonClient.sendOnStream(
             .unsubscribeLogs,
             payload: ServiceIDRequest(serviceId: serviceId)
@@ -707,9 +821,21 @@ final class AppState: ObservableObject {
         "\(serviceId)::\(model)"
     }
 
-    func loadOllamaModels(serviceId: String) async {
-        guard let daemonClient else { return }
-        guard loadingOllamaModels.insert(serviceId).inserted else { return }
+    func refreshAllOllamaModels(serviceId: String) async {
+        async let loadedErr = loadOllamaModels(serviceId: serviceId, updateErrorBanner: false)
+        async let installedErr = refreshInstalledOllamaModels(serviceId: serviceId, updateErrorBanner: false)
+        let errors = await [loadedErr, installedErr].compactMap { $0 }
+        if errors.isEmpty {
+            ollamaModelsErrorByService.removeValue(forKey: serviceId)
+        } else {
+            ollamaModelsErrorByService[serviceId] = errors.joined(separator: " · ")
+        }
+    }
+
+    @discardableResult
+    func loadOllamaModels(serviceId: String, updateErrorBanner: Bool = true) async -> String? {
+        guard let daemonClient else { return nil }
+        guard loadingOllamaModels.insert(serviceId).inserted else { return nil }
         defer { loadingOllamaModels.remove(serviceId) }
         do {
             let response: OllamaLoadedModelsResponse = try await daemonClient.send(
@@ -718,15 +844,23 @@ final class AppState: ObservableObject {
             )
             loadedModelsByService[serviceId] = response.models
             ollamaModelsUpdatedAt[serviceId] = Date()
-            ollamaModelsErrorByService.removeValue(forKey: serviceId)
+            if updateErrorBanner {
+                ollamaModelsErrorByService.removeValue(forKey: serviceId)
+            }
+            return nil
         } catch {
-            ollamaModelsErrorByService[serviceId] = "Failed to load Ollama models: \(error.localizedDescription)"
+            let message = "Failed to load Ollama models: \(error.localizedDescription)"
+            if updateErrorBanner {
+                ollamaModelsErrorByService[serviceId] = message
+            }
+            return message
         }
     }
 
-    func refreshInstalledOllamaModels(serviceId: String) async {
-        guard let daemonClient else { return }
-        guard loadingInstalledOllamaModels.insert(serviceId).inserted else { return }
+    @discardableResult
+    func refreshInstalledOllamaModels(serviceId: String, updateErrorBanner: Bool = true) async -> String? {
+        guard let daemonClient else { return nil }
+        guard loadingInstalledOllamaModels.insert(serviceId).inserted else { return nil }
         defer { loadingInstalledOllamaModels.remove(serviceId) }
         do {
             let response: OllamaInstalledModelsResponse = try await daemonClient.send(
@@ -735,9 +869,16 @@ final class AppState: ObservableObject {
             )
             installedOllamaModelsByService[serviceId] = response.models
             ollamaModelsUpdatedAt[serviceId] = Date()
-            ollamaModelsErrorByService.removeValue(forKey: serviceId)
+            if updateErrorBanner {
+                ollamaModelsErrorByService.removeValue(forKey: serviceId)
+            }
+            return nil
         } catch {
-            ollamaModelsErrorByService[serviceId] = "Failed to list installed Ollama models: \(error.localizedDescription)"
+            let message = "Failed to list installed Ollama models: \(error.localizedDescription)"
+            if updateErrorBanner {
+                ollamaModelsErrorByService[serviceId] = message
+            }
+            return message
         }
     }
 
@@ -900,14 +1041,28 @@ final class AppState: ObservableObject {
 
     // MARK: - Helpers
 
-    func openAddSheet() {
+    func openAddSheet(inInspector: Bool = false) {
         editingService = nil
-        showOnboardingSheet = true
+        if inInspector {
+            inspectorOnboardingSheetPresented = true
+        } else {
+            mainOnboardingSheetPresented = true
+        }
     }
 
-    func openEditSheet(for service: ServiceDefinition) {
+    func openEditSheet(for service: ServiceDefinition, inInspector: Bool = false) {
         editingService = service
-        showOnboardingSheet = true
+        if inInspector {
+            inspectorOnboardingSheetPresented = true
+        } else {
+            mainOnboardingSheetPresented = true
+        }
+    }
+
+    func requestAddServiceInMainWindow() {
+        editingService = nil
+        pendingOpenMainWindowForAdd = true
+        mainOnboardingSheetPresented = true
     }
 
     func showToast(_ message: String) {

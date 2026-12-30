@@ -6,10 +6,20 @@ import ToolDockCore
 signal(SIGPIPE, SIG_IGN)
 
 private final class DaemonRuntimeBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _didBeginShutdown = false
     var supervisor: Supervisor?
     var activeServer: IPCServer?
     var sigTermSource: DispatchSourceSignal?
     var sigIntSource: DispatchSourceSignal?
+
+    func tryBeginShutdown() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if _didBeginShutdown { return false }
+        _didBeginShutdown = true
+        return true
+    }
 }
 
 private func runDaemon() -> Never {
@@ -132,8 +142,11 @@ private func runDaemon() -> Never {
             box.activeServer = server
             fputs("[tooldockd] IPC server listening at \(paths.socketPath)\n", stderr)
 
-            // 8. Install SIGTERM/SIGINT graceful shutdown handlers.
+            // 8. Install SIGTERM/SIGINT graceful shutdown handlers on a dedicated queue
+            //    (NOT `.main`, which is blocked by `semaphore.wait()`).
+            let signalQueue = DispatchQueue(label: "com.tooldock.daemon.signals")
             let shutdownOnce: @Sendable () -> Void = {
+                guard box.tryBeginShutdown() else { return }
                 Task {
                     fputs("[tooldockd] Shutting down gracefully...\n", stderr)
                     await supervisor.shutdown()
@@ -143,13 +156,13 @@ private func runDaemon() -> Never {
             }
 
             signal(SIGTERM, SIG_IGN)
-            let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+            let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: signalQueue)
             termSrc.setEventHandler(handler: shutdownOnce)
             termSrc.resume()
             box.sigTermSource = termSrc
 
             signal(SIGINT, SIG_IGN)
-            let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+            let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: signalQueue)
             intSrc.setEventHandler(handler: shutdownOnce)
             intSrc.resume()
             box.sigIntSource = intSrc

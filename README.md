@@ -2,7 +2,7 @@
 
 ToolDock is a native macOS 14+ SwiftUI application (Dock icon + main dashboard window, secondary Menu Bar icon, and synced WidgetKit Desktop Widget) for managing local developer services from one control point:
 
-- **Local commands & binaries** — structured `executable` + `args` or login shell command, live `stdout`/`stderr` streaming, and process-group teardown.
+- **Local commands & binaries** — structured `executable` + `args` or login shell command, inline environment variables or linked `.env` files, live `stdout`/`stderr` streaming, and process-group teardown.
 - **Existing Podman containers** — auto-discovery, on-demand `podman machine` boot, optional idle VM stop, and lazy `podman logs -f` streaming.
 - **Ollama server & models** — managed lifecycle or external instance detection (`Ollama.app` / Homebrew), live logs, **Pull Model** with NDJSON download progress, **Installed Models** (`/api/tags`) with disk size and parameter/quantization badges, **Load** (with `/api/embed` fallback for embedding-only models), **Unload** (`keep_alive: 0`), and **Delete** (with confirmation).
 
@@ -110,6 +110,23 @@ launchctl print "gui/$(id -u)/com.tooldock.daemon"
 
 ---
 
+## Command Service Environment Variables & `.env` Files
+
+Command services support two **mutually exclusive** environment variable sources configured from the onboarding/edit sheet (**Environment Variables → Edit…**):
+
+- **Inline table (`CommandSpec.env`)** — add, edit, or remove masked key-value pairs directly in the UI (with Reveal/Hide toggle), bulk paste `KEY=VALUE` blocks, or run a one-time merge import from a `.env` file. Values are stored as **plaintext JSON** in `services.json` (`0600`).
+- **Linked `.env` file (`CommandSpec.envFile`)** — point the service at a project `.env` file (relative to `cwd`, `~/...`, or absolute). Only the path is stored in `services.json`; `tooldockd` validates the file on save and reads it fresh on every start and restart. The UI preview shows parsed key names and count only (never storing linked values in UI state).
+
+Notes & caveats:
+
+- **Single-line `.env` grammar:** Supports blank lines, full-line `#` comments, optional leading `export `, single quotes (verbatim), double quotes (`\"` and `\\` unescaping only), literal `$`/`#`/`=` in unquoted values, CRLF/LF, and optional UTF-8 BOM. Rejects unclosed quotes, multiline values, trailing tokens after closing quotes, NUL bytes, non-regular files, and files over 1 MB.
+- **macOS folder permissions (TCC):** Linking a `.env` file under `~/Desktop`, `~/Documents`, or `~/Downloads` may preview inside `ToolDock.app` via `NSOpenPanel`, while `tooldockd` fails with `EPERM`/`EACCES` on save. Move the project outside TCC-protected folders or grant `tooldockd` folder access.
+- **Shell-mode `PATH` caveat:** Shell-mode commands run `/bin/zsh -lc`, which sources `/etc/zprofile` and `~/.zprofile` *after* `tooldockd` injects environment variables. Those login profiles can overwrite `PATH` or other profile-exported variables. Use **structured executable mode** when overriding `PATH` (ToolDock resolves `executable` against the merged `PATH` override).
+
+> **Security note:** `services.json` is plaintext JSON (`0600`). Avoid putting API keys or secrets in inline `spec.env`; use a **Linked `.env` file** instead.
+
+---
+
 ## File & Log Locations
 
 | Purpose | Path | Mode |
@@ -122,7 +139,7 @@ launchctl print "gui/$(id -u)/com.tooldock.daemon"
 | IPC Unix domain socket | `~/Library/Group Containers/<TEAM_ID>.td/td.sock` | `0600` |
 | WidgetKit status snapshot | `~/Library/Group Containers/<TEAM_ID>.td/status.json` | atomic write |
 
-> **Security note:** `services.json` is plaintext JSON. Do not put API keys or secrets in `spec.env`; load them from a local `.env` file, wrapper script, or shell-mode profile sourcing instead.
+> **Security note:** `services.json` is plaintext JSON (`0600`). For Command services, prefer a **Linked `.env` file** (`spec.envFile`) over inline `spec.env` for secrets.
 
 ---
 

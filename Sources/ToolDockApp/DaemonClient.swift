@@ -82,7 +82,8 @@ actor DaemonClient {
     func sendOnStream<Req: Encodable & Sendable, Res: Decodable & Sendable>(
         _ name: IPCRequestName,
         payload: Req,
-        responseType: Res.Type = Res.self
+        responseType: Res.Type = Res.self,
+        timeout: TimeInterval = 10.0
     ) async throws -> Res {
         guard let connection = activeConnection else {
             throw IPCSocketError.closed
@@ -90,14 +91,32 @@ actor DaemonClient {
         let id = UUID().uuidString
         let request = try IPCEnvelope.request(id: id, name: name, payload: payload)
 
-        let response = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<IPCEnvelope, Error>) in
-            pendingStreamResponses[id] = continuation
-            do {
-                try connection.send(request)
-            } catch {
-                if let pending = pendingStreamResponses.removeValue(forKey: id) {
-                    pending.resume(throwing: error)
+        let timeoutTask = Task { [weak self] in
+            let nanos = UInt64(max(0.05, timeout) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            await self?.failPendingStreamResponse(id: id, error: IPCSocketError.timedOut)
+        }
+        defer { timeoutTask.cancel() }
+
+        let response = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<IPCEnvelope, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
+                pendingStreamResponses[id] = continuation
+                do {
+                    try connection.send(request)
+                } catch {
+                    if let pending = pendingStreamResponses.removeValue(forKey: id) {
+                        pending.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.failPendingStreamResponse(id: id, error: CancellationError())
             }
         }
 
@@ -108,6 +127,12 @@ actor DaemonClient {
             throw IPCSocketError.remoteError(err)
         }
         throw IPCSocketError.unexpectedResponse("Response marked ok=false without error payload")
+    }
+
+    private func failPendingStreamResponse(id: String, error: Error) {
+        if let pending = pendingStreamResponses.removeValue(forKey: id) {
+            pending.resume(throwing: error)
+        }
     }
 
     private func runEventLoop() async {

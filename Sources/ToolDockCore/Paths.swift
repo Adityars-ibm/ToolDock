@@ -191,4 +191,70 @@ public struct ToolDockPaths: Sendable, Equatable {
         }
         return path
     }
+
+    /// Standardizes both paths and contracts a leading `homeDirectory` to `~` only on a `/` directory boundary.
+    public static func contractTilde(
+        in path: String,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> String {
+        let standardizedPath = (path as NSString).standardizingPath
+        let standardizedHome = (homeDirectory as NSString).standardizingPath
+        guard !standardizedHome.isEmpty, standardizedHome != "/" else {
+            return standardizedPath
+        }
+        if standardizedPath == standardizedHome {
+            return "~"
+        }
+        let homePrefix = standardizedHome + "/"
+        if standardizedPath.hasPrefix(homePrefix) {
+            return "~/" + String(standardizedPath.dropFirst(homePrefix.count))
+        }
+        return standardizedPath
+    }
+
+    /// Resolves a linked `.env` file path against `cwd` and `homeDirectory`.
+    /// Relative paths with an empty/whitespace-only `cwd` are returned trimmed to avoid bogus `/.env` joins.
+    public static func resolveEnvFilePath(
+        _ envFile: String,
+        cwd: String,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> String {
+        let trimmedEnvFile = envFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        let expandedEnvFile = expandTilde(in: trimmedEnvFile, homeDirectory: homeDirectory)
+        if expandedEnvFile.hasPrefix("/") {
+            return (expandedEnvFile as NSString).standardizingPath
+        }
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedCwd.isEmpty {
+            return trimmedEnvFile
+        }
+        let expandedCwd = expandTilde(in: trimmedCwd, homeDirectory: homeDirectory)
+        let joined = (expandedCwd as NSString).appendingPathComponent(trimmedEnvFile)
+        return (joined as NSString).standardizingPath
+    }
+
+    /// Formats an absolute `.env` path for display: relative to `cwd` when inside `cwd`,
+    /// otherwise contracted with `~` when inside `homeDirectory`, enforcing `/` directory boundaries.
+    public static func displayEnvFilePath(
+        _ absolutePath: String,
+        cwd: String,
+        homeDirectory: String = NSHomeDirectory()
+    ) -> String {
+        let standardizedPath = (absolutePath as NSString).standardizingPath
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedCwd.isEmpty {
+            let expandedCwd = expandTilde(in: trimmedCwd, homeDirectory: homeDirectory)
+            let standardizedCwd = (expandedCwd as NSString).standardizingPath
+            if !standardizedCwd.isEmpty, standardizedCwd != "/" {
+                let cwdPrefix = standardizedCwd + "/"
+                if standardizedPath.hasPrefix(cwdPrefix) {
+                    let relative = String(standardizedPath.dropFirst(cwdPrefix.count))
+                    if !relative.isEmpty {
+                        return relative
+                    }
+                }
+            }
+        }
+        return contractTilde(in: standardizedPath, homeDirectory: homeDirectory)
+    }
 }

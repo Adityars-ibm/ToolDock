@@ -73,4 +73,46 @@ struct ShellEnvTests {
         #expect(merged["PATH"] == env.path)
         #expect(merged["FOO"] == "BAR")
     }
+
+    @Test("resolveExecutable honors pathOverride strictly including empty string without mutating self.path")
+    func resolveExecutableWithPathOverride() throws {
+        let defaultDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tooldock-shellenv-def-\(UUID().uuidString)", isDirectory: true)
+        let overrideDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("tooldock-shellenv-ovr-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: overrideDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: defaultDir)
+            try? FileManager.default.removeItem(at: overrideDir)
+        }
+
+        let defaultTool = defaultDir.appendingPathComponent("default-only-tool")
+        try Data("#!/bin/sh\necho default\n".utf8).write(to: defaultTool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: defaultTool.path)
+
+        let overrideTool = overrideDir.appendingPathComponent("override-only-tool")
+        try Data("#!/bin/sh\necho override\n".utf8).write(to: overrideTool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: overrideTool.path)
+
+        let env = ShellEnv(path: defaultDir.path)
+        #expect(env.resolveExecutable("default-only-tool") == defaultTool.path)
+        #expect(env.resolveExecutable("override-only-tool") == nil)
+
+        // Non-nil override strictly replaces search path.
+        #expect(env.resolveExecutable("override-only-tool", pathOverride: overrideDir.path) == overrideTool.path)
+        #expect(env.resolveExecutable("default-only-tool", pathOverride: overrideDir.path) == nil)
+
+        // Explicit empty PATH fails bare executable lookup instead of falling back to self.path.
+        #expect(env.resolveExecutable("default-only-tool", pathOverride: "") == nil)
+        // Explicit path still resolves regardless of pathOverride.
+        #expect(env.resolveExecutable(defaultTool.path, pathOverride: "") == defaultTool.path)
+
+        // Self.path remains unchanged after overrides.
+        #expect(env.path == defaultDir.path)
+
+        // mergedEnvironment honors explicit empty PATH override.
+        let emptyMerged = env.mergedEnvironment(overrides: ["PATH": ""])
+        #expect(emptyMerged["PATH"] == "")
+    }
 }

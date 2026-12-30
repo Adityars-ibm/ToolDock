@@ -15,13 +15,15 @@ enum ServiceDetailTab: String, Identifiable {
 /// simultaneously without colliding on `subscribe_logs` / `unsubscribe_logs`.
 struct ServiceDetailView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.desktopTypography) private var typo
 
     let service: ServiceDefinition
     let state: ServiceState
+    var inInspector: Bool = false
 
     @State private var showRemoveConfirmation = false
     @State private var logSubscriptionOwner = UUID()
-    @State private var selectedTab: ServiceDetailTab = .logs
+    @State private var selectedTabByService: [String: ServiceDetailTab] = [:]
 
     private var availableTabs: [ServiceDetailTab] {
         switch service.type {
@@ -46,7 +48,19 @@ struct ServiceDetailView: View {
     }
 
     private var activeTab: ServiceDetailTab {
-        availableTabs.contains(selectedTab) ? selectedTab : primaryTab
+        if let saved = selectedTabByService[service.id], availableTabs.contains(saved) {
+            return saved
+        }
+        return primaryTab
+    }
+
+    private var selectedTabBinding: Binding<ServiceDetailTab> {
+        Binding(
+            get: { activeTab },
+            set: { newTab in
+                selectedTabByService[service.id] = newTab
+            }
+        )
     }
 
     private var shouldStreamLogs: Bool {
@@ -61,54 +75,51 @@ struct ServiceDetailView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle.fill")
                         .foregroundStyle(.blue)
+                        .font(typo.body)
                     Text("Managed externally — stop via Ollama.app or brew services")
-                        .font(.caption)
+                        .font(typo.body)
                     Spacer()
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 10)
                 .background(Color.blue.opacity(0.10))
             }
 
             Divider()
 
-            // Secondary Controls pinned above the tab switcher
-            HStack {
-                Toggle("Auto-start on login", isOn: Binding(
-                    get: { service.autoStart },
-                    set: { _ in Task { await appState.toggleAutoStart(for: service) } }
-                ))
-                .controlSize(.small)
-
-                Spacer()
-
-                if let detail = state.statusDetail, !detail.isEmpty {
-                    Text(detail)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(Color.secondary.opacity(0.04))
-
-            if availableTabs.count > 1 {
-                Divider()
-                HStack {
-                    Picker("Detail Tab", selection: $selectedTab) {
+            // Consolidated bar: tab switcher (when applicable) + auto-start toggle + status detail
+            HStack(spacing: 16) {
+                if availableTabs.count > 1 {
+                    Picker("Detail Tab", selection: selectedTabBinding) {
                         ForEach(availableTabs) { tab in
                             Text(tab.rawValue).tag(tab)
                         }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
-                    .frame(maxWidth: 220)
-                    Spacer()
+                    .controlSize(typo.secondaryControlSize)
+                    .frame(maxWidth: 260)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .background(Color.secondary.opacity(0.02))
+
+                Toggle("Auto-start on login", isOn: Binding(
+                    get: { service.autoStart },
+                    set: { _ in Task { await appState.toggleAutoStart(for: service) } }
+                ))
+                .font(typo.body)
+                .controlSize(typo.secondaryControlSize)
+
+                Spacer()
+
+                if let detail = state.statusDetail, !detail.isEmpty {
+                    Text(detail)
+                        .font(typo.secondary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+            .background(Color.secondary.opacity(0.04))
 
             Divider()
 
@@ -128,16 +139,12 @@ struct ServiceDetailView: View {
             Text("If running, ToolDock will stop the service before removing it from services.json.")
         }
         .onAppear {
-            selectedTab = primaryTab
             syncLogSubscription()
         }
         .onChange(of: service.id) { _, _ in
-            if !availableTabs.contains(selectedTab) {
-                selectedTab = primaryTab
-            }
             syncLogSubscription()
         }
-        .onChange(of: selectedTab) { _, _ in
+        .onChange(of: activeTab) { _, _ in
             syncLogSubscription()
         }
         .onDisappear {
@@ -147,60 +154,75 @@ struct ServiceDetailView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
                         Circle()
                             .fill(ServiceStatusStyle.color(state.status))
-                            .frame(width: 10, height: 10)
+                            .frame(width: 11, height: 11)
+                            .accessibilityLabel(state.status.rawValue.capitalized)
                         Text(service.name)
-                            .font(.title3.weight(.semibold))
+                            .font(typo.pageTitle)
                         Text(state.status.rawValue.capitalized)
-                            .font(.caption.weight(.medium))
+                            .font(typo.bodyMedium)
                             .foregroundStyle(ServiceStatusStyle.color(state.status))
 
                         if state.restartRequired {
-                            Text("Restart Required")
-                                .font(.caption2.weight(.semibold))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(Color.orange.opacity(0.2)))
-                                .foregroundStyle(.orange)
+                            Button {
+                                Task { await appState.restartService(id: service.id) }
+                            } label: {
+                                Label("Restart Now", systemImage: "arrow.clockwise")
+                                    .font(typo.badge)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 3)
+                                    .background(Capsule().fill(Color.orange.opacity(0.22)))
+                                    .foregroundStyle(.orange)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(state.external || state.status.isTransitional)
+                            .help("Configuration changed — click to restart and apply changes")
                         }
                     }
 
                     Text(appState.summaryText(for: service))
-                        .font(.system(.caption, design: .monospaced))
+                        .font(typo.monoBody)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 14) {
                         if case let .command(spec) = service.spec {
                             Text("cwd: \(spec.cwd)")
-                                .font(.system(.caption2, design: .monospaced))
+                                .font(typo.monoSecondary)
                                 .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
                         }
                         if let pid = state.pid {
-                            Text("PID \(pid) · up \(UptimeFormatter.format(startedAtISO: state.startedAt))")
-                                .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                            TimelineView(.periodic(from: .now, by: 15)) { _ in
+                                Text("PID \(pid) · up \(UptimeFormatter.format(startedAtISO: state.startedAt))")
+                                    .font(typo.monoSecondary)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                    .textSelection(.enabled)
+                            }
                         }
                         if let exitCode = state.exitCode {
                             Text("exit \(exitCode)")
-                                .font(.system(.caption2, design: .monospaced))
+                                .font(typo.monoSecondary)
                                 .foregroundStyle(exitCode == 0 ? Color.secondary : Color.red)
+                                .textSelection(.enabled)
                         }
                     }
 
                     if let errorMessage = state.errorMessage, !errorMessage.isEmpty {
                         Text(errorMessage)
-                            .font(.caption)
+                            .font(typo.body)
                             .foregroundStyle(.red)
+                            .textSelection(.enabled)
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 12)
 
                 actionButtons
             }
@@ -209,14 +231,15 @@ struct ServiceDetailView: View {
                 commandQuickActionBar(spec: spec)
             }
         }
-        .padding(16)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
     }
 
     private func commandQuickActionBar(spec: CommandSpec) -> some View {
         let dirExists = TerminalLauncher.directoryExists(cwd: spec.cwd)
         let commandString = appState.summaryText(for: service)
 
-        return HStack(spacing: 6) {
+        return HStack(spacing: 8) {
             Button {
                 if !TerminalLauncher.openInFinder(cwd: spec.cwd) {
                     appState.errorBanner = "Directory does not exist: \(ToolDockPaths.expandTilde(in: spec.cwd))"
@@ -224,7 +247,7 @@ struct ServiceDetailView: View {
             } label: {
                 Label("Open in Finder", systemImage: "folder")
             }
-            .controlSize(.small)
+            .controlSize(typo.secondaryControlSize)
             .disabled(!dirExists)
             .help(dirExists ? "Reveal working directory in Finder" : "Working directory does not exist on disk")
 
@@ -235,7 +258,7 @@ struct ServiceDetailView: View {
             } label: {
                 Label("Open in Terminal", systemImage: "terminal")
             }
-            .controlSize(.small)
+            .controlSize(typo.secondaryControlSize)
             .disabled(!dirExists)
             .help(dirExists ? "Open working directory in Terminal.app" : "Working directory does not exist on disk")
 
@@ -246,7 +269,7 @@ struct ServiceDetailView: View {
             } label: {
                 Label("Copy Command", systemImage: "doc.on.doc")
             }
-            .controlSize(.small)
+            .controlSize(typo.secondaryControlSize)
             .disabled(commandString.isEmpty)
             .help("Copy command string to clipboard")
 
@@ -255,45 +278,46 @@ struct ServiceDetailView: View {
     }
 
     private var actionButtons: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             if let port = service.port {
                 Button("Open :\(port)") {
                     if let url = URL(string: "http://localhost:\(port)") {
                         NSWorkspace.shared.open(url)
                     }
                 }
-                .controlSize(.small)
+                .controlSize(typo.primaryControlSize)
             }
 
             if state.status == .running {
                 Button("Stop") {
                     Task { await appState.stopService(id: service.id) }
                 }
-                .controlSize(.small)
+                .controlSize(typo.primaryControlSize)
                 .disabled(state.external)
             } else {
                 Button("Start") {
                     Task { await appState.startService(id: service.id) }
                 }
-                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .controlSize(typo.primaryControlSize)
                 .disabled(state.external || state.status.isTransitional)
             }
 
             Button("Restart") {
                 Task { await appState.restartService(id: service.id) }
             }
-            .controlSize(.small)
+            .controlSize(typo.primaryControlSize)
             .disabled(state.external || state.status.isTransitional)
 
             Button("Edit") {
-                appState.openEditSheet(for: service)
+                appState.openEditSheet(for: service, inInspector: inInspector)
             }
-            .controlSize(.small)
+            .controlSize(typo.primaryControlSize)
 
             Button("Remove", role: .destructive) {
                 showRemoveConfirmation = true
             }
-            .controlSize(.small)
+            .controlSize(typo.primaryControlSize)
             .foregroundStyle(.red)
         }
     }

@@ -5,6 +5,31 @@ import ToolDockCore
 struct MenuBarPopoverView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.openWindow) private var openWindow
+    @State private var searchQuery = ""
+    @State private var filterMode: ServiceFilterMode = .all
+
+    private var popoverFilteredServices: [ServiceDefinition] {
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return appState.services.filter { service in
+            let svcState = appState.state(for: service.id)
+            switch filterMode {
+            case .all:
+                break
+            case .running:
+                if svcState.status != .running { return false }
+            case .autoStart:
+                if !service.autoStart { return false }
+            case .stoppedOrError:
+                if svcState.status == .running { return false }
+            }
+            guard !query.isEmpty else { return true }
+            if service.name.lowercased().contains(query) { return true }
+            if service.id.lowercased().contains(query) { return true }
+            if let port = service.port, String(port).contains(query) { return true }
+            if appState.summaryText(for: service).lowercased().contains(query) { return true }
+            return false
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -28,10 +53,6 @@ struct MenuBarPopoverView: View {
         .onAppear {
             appState.start()
             Task { await appState.refreshServices() }
-        }
-        .sheet(isPresented: $appState.showOnboardingSheet) {
-            OnboardingSheetView(editingService: appState.editingService)
-                .environmentObject(appState)
         }
     }
 
@@ -119,25 +140,35 @@ struct MenuBarPopoverView: View {
     }
 
     private var podmanMachinePill: some View {
-        let state = appState.podmanMachineState
-        let color: Color = {
-            switch state {
-            case .running: return .green
-            case .starting, .stopping: return .orange
-            case .error, .unavailable: return .red
-            case .stopped: return .secondary
-            }
-        }()
+        let vmState = appState.podmanMachineState
+        let color = ServiceStatusStyle.podmanMachineColor(vmState)
 
-        return HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text("VM: \(state.rawValue)")
-                .font(.system(size: 10, weight: .medium, design: .monospaced))
+        return Menu {
+            if vmState == .running {
+                Button("Stop Podman Machine", role: .destructive) {
+                    Task { await appState.stopPodmanMachine() }
+                }
+            } else if vmState == .stopped || vmState == .error {
+                Button("Start Podman Machine") {
+                    Task { await appState.startPodmanMachine() }
+                }
+            } else {
+                Text("VM is \(vmState.rawValue)…")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Circle().fill(color).frame(width: 6, height: 6)
+                Text("VM: \(vmState.rawValue)")
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule().strokeBorder(color.opacity(0.45)))
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(Capsule().strokeBorder(color.opacity(0.45)))
-        .help("Podman Machine state")
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(vmState.isTransitional || vmState == .unavailable)
+        .help("Podman Machine controls")
     }
 
     private var searchAndFilters: some View {
@@ -146,18 +177,19 @@ struct MenuBarPopoverView: View {
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(.secondary)
                     .font(.caption)
-                TextField("Filter services or commands…", text: $appState.searchQuery)
+                TextField("Filter services or commands…", text: $searchQuery)
                     .textFieldStyle(.plain)
                     .font(.caption)
-                if !appState.searchQuery.isEmpty {
+                if !searchQuery.isEmpty {
                     Button {
-                        appState.searchQuery = ""
+                        searchQuery = ""
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(.secondary)
                             .font(.caption)
                     }
                     .buttonStyle(.borderless)
+                    .accessibilityLabel("Clear search")
                 }
             }
             .padding(.horizontal, 8)
@@ -168,9 +200,9 @@ struct MenuBarPopoverView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(ServiceFilterMode.allCases) { mode in
-                        let isActive = appState.filterMode == mode
+                        let isActive = filterMode == mode
                         Button {
-                            appState.filterMode = mode
+                            filterMode = mode
                         } label: {
                             Text(mode.rawValue)
                                 .font(.caption2.weight(.medium))
@@ -193,7 +225,7 @@ struct MenuBarPopoverView: View {
 
     private var serviceList: some View {
         Group {
-            if appState.filteredServices.isEmpty {
+            if popoverFilteredServices.isEmpty {
                 VStack(spacing: 8) {
                     Spacer()
                     Text(appState.services.isEmpty ? "No services configured yet." : "No services match the current filter.")
@@ -201,7 +233,9 @@ struct MenuBarPopoverView: View {
                         .foregroundStyle(.secondary)
                     if appState.services.isEmpty {
                         Button("+ Add Tool") {
-                            appState.openAddSheet()
+                            openWindow(id: "main")
+                            NSApp.activate()
+                            appState.openAddSheet(inInspector: false)
                         }
                         .controlSize(.small)
                     }
@@ -211,16 +245,16 @@ struct MenuBarPopoverView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(appState.filteredServices, id: \.id) { service in
+                        ForEach(popoverFilteredServices, id: \.id) { service in
                             ServiceRowView(
                                 service: service,
                                 state: appState.state(for: service.id),
                                 summary: appState.summaryText(for: service),
                                 isSelected: appState.selectedServiceId == service.id,
                                 onSelect: {
-                                    appState.selectedServiceId = service.id
+                                    appState.inspectorTargetServiceId = service.id
                                     openWindow(id: "inspector")
-                                    NSApp.activate(ignoringOtherApps: true)
+                                    NSApp.activate()
                                 },
                                 onToggle: { _ in
                                     Task { await appState.toggleService(id: service.id) }
@@ -237,7 +271,9 @@ struct MenuBarPopoverView: View {
     private var footer: some View {
         HStack(spacing: 8) {
             Button {
-                appState.openAddSheet()
+                openWindow(id: "main")
+                NSApp.activate()
+                appState.openAddSheet(inInspector: false)
             } label: {
                 Label("Add Tool", systemImage: "plus")
                     .font(.caption.weight(.medium))
@@ -247,7 +283,7 @@ struct MenuBarPopoverView: View {
 
             Button("Open ToolDock") {
                 openWindow(id: "main")
-                NSApp.activate(ignoringOtherApps: true)
+                NSApp.activate()
             }
             .controlSize(.small)
             .buttonStyle(.borderless)
@@ -259,15 +295,12 @@ struct MenuBarPopoverView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
-            Button {
-                openWindow(id: "settings")
-                NSApp.activate(ignoringOtherApps: true)
-            } label: {
+            SettingsLink {
                 Image(systemName: "gearshape")
                     .font(.caption)
             }
             .buttonStyle(.borderless)
-            .help("Settings")
+            .help("Settings (⌘,)")
 
             Button("Quit ToolDock") {
                 NSApp.terminate(nil)
@@ -325,7 +358,7 @@ private struct ServiceRowView: View {
                             .lineLimit(1)
 
                         Text(typeLabel)
-                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(RoundedRectangle(cornerRadius: 3).fill(Color.secondary.opacity(0.14)))
@@ -333,7 +366,7 @@ private struct ServiceRowView: View {
 
                         if service.autoStart {
                             Text("Auto")
-                                .font(.system(size: 9, weight: .medium))
+                                .font(.system(size: 10, weight: .medium))
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
                                 .background(RoundedRectangle(cornerRadius: 3).strokeBorder(Color.secondary.opacity(0.3)))
@@ -342,7 +375,7 @@ private struct ServiceRowView: View {
 
                         if state.external {
                             Text("External")
-                                .font(.system(size: 9, weight: .medium))
+                                .font(.system(size: 10, weight: .medium))
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
                                 .background(RoundedRectangle(cornerRadius: 3).fill(Color.blue.opacity(0.16)))
@@ -351,7 +384,7 @@ private struct ServiceRowView: View {
 
                         if state.restartRequired {
                             Text("Restart")
-                                .font(.system(size: 9, weight: .medium))
+                                .font(.system(size: 10, weight: .medium))
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
                                 .background(RoundedRectangle(cornerRadius: 3).fill(Color.orange.opacity(0.18)))
@@ -360,7 +393,7 @@ private struct ServiceRowView: View {
 
                         if state.status == .error {
                             Text("Error")
-                                .font(.system(size: 9, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(.red)
                         }
                     }

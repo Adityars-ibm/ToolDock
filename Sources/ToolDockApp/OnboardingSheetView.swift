@@ -5,6 +5,7 @@ import ToolDockCore
 struct OnboardingSheetView: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.desktopTypography) private var typo
 
     let editingService: ServiceDefinition?
 
@@ -19,6 +20,9 @@ struct OnboardingSheetView: View {
     @State private var executable = ""
     @State private var argsText = ""
     @State private var cwd = "~/"
+    @State private var envVars: [String: String] = [:]
+    @State private var envFilePath = ""
+    @State private var showEnvEditor = false
 
     // Podman fields
     @State private var containerName = ""
@@ -33,14 +37,20 @@ struct OnboardingSheetView: View {
 
     private var isEditing: Bool { editingService != nil }
 
+    private var canSaveAndRestart: Bool {
+        guard let existing = editingService else { return false }
+        let st = appState.state(for: existing.id)
+        return st.status == .running && !st.external
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(isEditing ? "Edit Service" : "Onboard New Service")
-                        .font(.headline)
+                        .font(typo.title)
                     Text("Saved to services.json and synced with the Menu Bar and Desktop Widget.")
-                        .font(.caption2)
+                        .font(typo.secondary)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -48,27 +58,33 @@ struct OnboardingSheetView: View {
                     dismiss()
                 } label: {
                     Image(systemName: "xmark.circle.fill")
+                        .font(typo.title)
                         .foregroundStyle(.secondary)
+                        .frame(minWidth: 24, minHeight: 24)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderless)
+                .accessibilityLabel("Close")
             }
-            .padding(16)
+            .padding(18)
 
             Divider()
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 14) {
                     Picker("Service Type", selection: $serviceType) {
                         Text("Command").tag(ServiceType.command)
                         Text("Podman").tag(ServiceType.podman)
                         Text("Ollama").tag(ServiceType.ollama)
                     }
                     .pickerStyle(.segmented)
+                    .controlSize(typo.secondaryControlSize)
                     .disabled(isEditing)
 
                     labeledField("Service Name *") {
                         TextField("e.g., Local Notes API", text: $name)
                             .textFieldStyle(.roundedBorder)
+                            .font(typo.body)
                     }
 
                     switch serviceType {
@@ -81,39 +97,52 @@ struct OnboardingSheetView: View {
                     }
 
                     Toggle("Auto-start on macOS login", isOn: $autoStart)
+                        .font(typo.body)
                         .padding(.top, 4)
 
                     if let validationError {
                         Text(validationError)
-                            .font(.caption)
+                            .font(typo.secondary)
                             .foregroundStyle(.red)
-                            .padding(8)
+                            .textSelection(.enabled)
+                            .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(RoundedRectangle(cornerRadius: 6).fill(Color.red.opacity(0.1)))
+                            .background(RoundedRectangle(cornerRadius: 7).fill(Color.red.opacity(0.1)))
                     }
                 }
-                .padding(16)
+                .padding(18)
             }
 
             Divider()
 
-            HStack {
+            HStack(spacing: 10) {
                 Spacer()
                 Button("Cancel") {
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
+                .controlSize(typo.primaryControlSize)
+
+                if canSaveAndRestart {
+                    Button("Save & Restart") {
+                        Task { await save(restartAfterSave: true) }
+                    }
+                    .controlSize(typo.primaryControlSize)
+                    .disabled(isSaving)
+                }
 
                 Button(isEditing ? "Save Changes" : "Add & Save") {
-                    Task { await save() }
+                    Task { await save(restartAfterSave: false) }
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
+                .controlSize(typo.primaryControlSize)
                 .disabled(isSaving)
             }
-            .padding(12)
+            .padding(14)
         }
-        .frame(width: 440, height: 500)
+        .desktopTypographyRoot()
+        .frame(minWidth: 540, idealWidth: 560, minHeight: 580)
         .onAppear {
             populateFromEditingService()
             if serviceType == .podman {
@@ -129,89 +158,115 @@ struct OnboardingSheetView: View {
                 Task { await appState.discoverPodmanContainers() }
             }
         }
+        .sheet(isPresented: $showEnvEditor) {
+            let trimmedEnvFile = envFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            EnvironmentVariablesEditorSheet(
+                cwd: cwd,
+                initialEnv: envVars,
+                initialEnvFile: trimmedEnvFile.isEmpty ? nil : trimmedEnvFile
+            ) { updatedEnv, updatedEnvFile in
+                envVars = updatedEnv
+                envFilePath = updatedEnvFile ?? ""
+            }
+        }
     }
 
     private var commandFields: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             if !useStructuredMode {
                 labeledField("Start Command *") {
                     TextField("e.g., npm run dev", text: $shellCommand)
                         .textFieldStyle(.roundedBorder)
-                        .font(.system(.body, design: .monospaced))
+                        .font(typo.monoBody)
                 }
             }
 
             DisclosureGroup("Structured executable mode (optional)", isExpanded: $useStructuredMode) {
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 10) {
                     labeledField("Executable *") {
                         TextField("e.g., /usr/bin/env or python3", text: $executable)
                             .textFieldStyle(.roundedBorder)
-                            .font(.system(.body, design: .monospaced))
+                            .font(typo.monoBody)
                     }
                     labeledField("Arguments (space-separated)") {
                         TextField("e.g., python3 app.py", text: $argsText)
                             .textFieldStyle(.roundedBorder)
-                            .font(.system(.body, design: .monospaced))
+                            .font(typo.monoBody)
                     }
                 }
-                .padding(.top, 6)
+                .padding(.top, 8)
             }
-            .font(.caption)
+            .font(typo.secondaryMedium)
 
-            HStack(alignment: .bottom, spacing: 8) {
+            HStack(alignment: .bottom, spacing: 10) {
                 labeledField("Working Directory *") {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         TextField("~/tools/my-service", text: $cwd)
                             .textFieldStyle(.roundedBorder)
-                            .font(.system(.body, design: .monospaced))
+                            .font(typo.monoBody)
                         Button("Choose…") {
                             pickDirectory()
                         }
+                        .controlSize(typo.secondaryControlSize)
                     }
                 }
 
                 labeledField("Port (optional)") {
                     TextField("4040", text: $portText)
                         .textFieldStyle(.roundedBorder)
-                        .font(.system(.body, design: .monospaced))
-                        .frame(width: 90)
+                        .font(typo.monoBody)
+                        .frame(width: 100)
                 }
             }
 
-            Text("Note: services.json is plaintext. Load secrets from a local .env file or wrapper script.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            labeledField("Environment Variables") {
+                HStack(spacing: 8) {
+                    Text(environmentSummaryText)
+                        .font(envFilePath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? typo.secondary : typo.monoSecondary)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button("Edit…") {
+                        showEnvEditor = true
+                    }
+                    .controlSize(typo.secondaryControlSize)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Color.secondary.opacity(0.08)))
+            }
         }
     }
 
     private var podmanFields: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Text("Podman Machine: \(appState.podmanMachineState.rawValue)")
-                    .font(.caption.weight(.medium))
+                    .font(typo.secondaryMedium)
                     .foregroundStyle(appState.isPodmanMachineRunningForDiscovery ? .green : .secondary)
                 Spacer()
                 Button("Refresh") {
                     Task { await appState.discoverPodmanContainers() }
                 }
-                .controlSize(.small)
+                .controlSize(typo.secondaryControlSize)
                 .disabled(appState.isDiscoveringPodman)
             }
 
             if !appState.isPodmanMachineRunningForDiscovery {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Podman machine is not currently running. Start it to discover existing containers, or enter a container name manually.")
-                        .font(.caption2)
+                        .font(typo.secondary)
                         .foregroundStyle(.secondary)
                     Button("Start Podman Machine") {
                         Task {
                             await appState.startPodmanMachine()
                         }
                     }
-                    .controlSize(.small)
+                    .controlSize(typo.secondaryControlSize)
                     .disabled(appState.podmanMachineState == .starting)
                 }
-                .padding(10)
+                .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.10)))
             }
@@ -225,66 +280,82 @@ struct OnboardingSheetView: View {
                         }
                     }
                     .labelsHidden()
+                    .onChange(of: containerName) { _, picked in
+                        if !picked.isEmpty && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            name = picked
+                        }
+                    }
                 }
                 Button("Enter container name manually") {
                     useManualContainerName = true
                 }
                 .buttonStyle(.borderless)
-                .font(.caption2)
+                .font(typo.secondary)
             } else {
                 labeledField("Container Name *") {
                     TextField("e.g., postgres-dev", text: $containerName)
                         .textFieldStyle(.roundedBorder)
-                        .font(.system(.body, design: .monospaced))
+                        .font(typo.monoBody)
                 }
                 if appState.isPodmanMachineRunningForDiscovery && !appState.discoveredContainers.isEmpty {
                     Button("Pick from discovered containers") {
                         useManualContainerName = false
                     }
                     .buttonStyle(.borderless)
-                    .font(.caption2)
+                    .font(typo.secondary)
                 }
             }
 
             labeledField("Port (optional)") {
                 TextField("5432", text: $portText)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(.body, design: .monospaced))
-                    .frame(width: 110)
+                    .font(typo.monoBody)
+                    .frame(width: 120)
             }
         }
     }
 
     private var ollamaFields: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
                 labeledField("Host *") {
                     TextField("127.0.0.1", text: $ollamaHost)
                         .textFieldStyle(.roundedBorder)
-                        .font(.system(.body, design: .monospaced))
+                        .font(typo.monoBody)
                 }
                 labeledField("Port") {
                     TextField("11434", text: $portText)
                         .textFieldStyle(.roundedBorder)
-                        .font(.system(.body, design: .monospaced))
-                        .frame(width: 100)
+                        .font(typo.monoBody)
+                        .frame(width: 110)
                 }
             }
 
             labeledField("Executable Path *") {
                 TextField("ollama", text: $ollamaExecutablePath)
                     .textFieldStyle(.roundedBorder)
-                    .font(.system(.body, design: .monospaced))
+                    .font(typo.monoBody)
             }
         }
     }
 
     private func labeledField<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
             Text(label)
-                .font(.caption.weight(.medium))
+                .font(typo.secondaryMedium)
             content()
         }
+    }
+
+    private var environmentSummaryText: String {
+        let trimmedPath = envFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedPath.isEmpty {
+            return "Linked: \(trimmedPath)"
+        }
+        if envVars.isEmpty {
+            return "None"
+        }
+        return envVars.count == 1 ? "1 inline var" : "\(envVars.count) inline vars"
     }
 
     private func pickDirectory() {
@@ -293,12 +364,7 @@ struct OnboardingSheetView: View {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         if panel.runModal() == .OK, let url = panel.url {
-            let home = NSHomeDirectory()
-            if url.path.hasPrefix(home) {
-                cwd = "~" + url.path.dropFirst(home.count)
-            } else {
-                cwd = url.path
-            }
+            cwd = ToolDockPaths.contractTilde(in: url.path)
         }
     }
 
@@ -315,6 +381,8 @@ struct OnboardingSheetView: View {
         switch svc.spec {
         case let .command(spec):
             cwd = spec.cwd
+            envVars = spec.env
+            envFilePath = spec.trimmedEnvFile ?? ""
             if let shell = spec.shellCommand, !shell.isEmpty {
                 useStructuredMode = false
                 shellCommand = shell
@@ -333,7 +401,7 @@ struct OnboardingSheetView: View {
         }
     }
 
-    private func save() async {
+    private func save(restartAfterSave: Bool = false) async {
         validationError = nil
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty else {
@@ -360,6 +428,16 @@ struct OnboardingSheetView: View {
                 validationError = "Working directory is required."
                 return
             }
+            let trimmedEnvFile = envFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let specEnv: [String: String]
+            let specEnvFile: String?
+            if !trimmedEnvFile.isEmpty {
+                specEnv = [:]
+                specEnvFile = trimmedEnvFile
+            } else {
+                specEnv = envVars
+                specEnvFile = nil
+            }
             if useStructuredMode {
                 let trimmedExec = executable.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmedExec.isEmpty else {
@@ -367,26 +445,32 @@ struct OnboardingSheetView: View {
                     return
                 }
                 let args = argsText.split(separator: " ").map(String.init)
-                let existingEnv: [String: String]
-                if case let .command(oldSpec) = editingService?.spec {
-                    existingEnv = oldSpec.env
-                } else {
-                    existingEnv = [:]
-                }
-                spec = .command(CommandSpec(shellCommand: nil, executable: trimmedExec, args: args, cwd: trimmedCwd, env: existingEnv))
+                spec = .command(
+                    CommandSpec(
+                        shellCommand: nil,
+                        executable: trimmedExec,
+                        args: args,
+                        cwd: trimmedCwd,
+                        env: specEnv,
+                        envFile: specEnvFile
+                    )
+                )
             } else {
                 let trimmedCmd = shellCommand.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmedCmd.isEmpty else {
                     validationError = "Start command is required."
                     return
                 }
-                let existingEnv: [String: String]
-                if case let .command(oldSpec) = editingService?.spec {
-                    existingEnv = oldSpec.env
-                } else {
-                    existingEnv = [:]
-                }
-                spec = .command(CommandSpec(shellCommand: trimmedCmd, executable: nil, args: [], cwd: trimmedCwd, env: existingEnv))
+                spec = .command(
+                    CommandSpec(
+                        shellCommand: trimmedCmd,
+                        executable: nil,
+                        args: [],
+                        cwd: trimmedCwd,
+                        env: specEnv,
+                        envFile: specEnvFile
+                    )
+                )
             }
         case .podman:
             let trimmedContainer = containerName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -436,6 +520,9 @@ struct OnboardingSheetView: View {
         }
 
         if ok {
+            if restartAfterSave, let existing = editingService {
+                await appState.restartService(id: existing.id)
+            }
             dismiss()
         } else {
             validationError = appState.errorBanner ?? "Failed to save service."

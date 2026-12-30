@@ -15,6 +15,7 @@ enum LogStreamFilter: String, CaseIterable, Identifiable {
 /// and `InspectorWindowView` remain independent.
 struct ServiceLogsTabView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.desktopTypography) private var typo
 
     let serviceId: String
 
@@ -32,40 +33,30 @@ struct ServiceLogsTabView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             toolbar
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 3) {
+                    LazyVStack(alignment: .leading, spacing: 4) {
                         if allLogs.isEmpty {
                             Text("No log lines captured yet.")
-                                .font(.system(.caption, design: .monospaced))
+                                .font(typo.logFont)
                                 .foregroundStyle(.secondary)
-                                .padding(8)
+                                .padding(12)
                         } else if cachedFilteredLines.isEmpty {
                             Text("No log lines match the current filter.")
-                                .font(.system(.caption, design: .monospaced))
+                                .font(typo.logFont)
                                 .foregroundStyle(.secondary)
-                                .padding(8)
+                                .padding(12)
                         } else {
                             ForEach(cachedFilteredLines) { line in
-                                HStack(alignment: .top, spacing: 8) {
-                                    Text(shortTime(line.entry.timestamp))
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .monospacedDigit()
-                                    Text(line.entry.text)
-                                        .font(.system(size: 11, design: .monospaced))
-                                        .foregroundStyle(line.entry.stream == .stderr ? Color.red : Color.primary)
-                                        .textSelection(.enabled)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                }
-                                .id(line.id)
+                                logRow(line)
+                                    .id(line.id)
                             }
                         }
                     }
-                    .padding(10)
+                    .padding(14)
                 }
                 .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .textBackgroundColor)))
                 .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.2)))
@@ -87,38 +78,85 @@ struct ServiceLogsTabView: View {
                 .onChange(of: streamFilter) { _, _ in
                     recomputeFilteredLines()
                 }
+                .onChange(of: pauseAutoScroll) { _, isPaused in
+                    if !isPaused {
+                        scrollToBottomIfNeeded(proxy: proxy, animated: true)
+                    }
+                }
             }
         }
-        .padding(16)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func logRow(_ line: IdentifiedLogLine) -> some View {
+        let isStderr = line.entry.stream == .stderr
+        return HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Text(line.formattedLocalTime)
+                .font(typo.logFont)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
+            if isStderr {
+                Text("ERR")
+                    .font(typo.monoBadge)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(RoundedRectangle(cornerRadius: 3).fill(Color.red.opacity(0.16)))
+                    .foregroundStyle(.red)
+            }
+
+            Text(line.displayText)
+                .font(typo.logFont)
+                .foregroundStyle(isStderr ? Color.red : Color.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.vertical, 1)
+        .contextMenu {
+            Button("Copy Line") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(line.displayText, forType: .string)
+                appState.showToast("Copied log line")
+            }
+            Button("Copy Line with Timestamp") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString("\(line.formattedLocalTime)  \(line.displayText)", forType: .string)
+                appState.showToast("Copied timestamped line")
+            }
+        }
+    }
+
     private var toolbar: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                HStack(spacing: 5) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                HStack(spacing: 7) {
                     Image(systemName: "magnifyingglass")
                         .foregroundStyle(.secondary)
-                        .font(.caption2)
+                        .font(typo.secondary)
                     TextField("Search logs…", text: $searchQuery)
                         .textFieldStyle(.plain)
-                        .font(.caption)
+                        .font(typo.body)
                     if !searchQuery.isEmpty {
                         Button {
                             searchQuery = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(.secondary)
-                                .font(.caption2)
+                                .font(typo.secondary)
+                                .frame(minWidth: 24, minHeight: 24)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("Clear log search")
                     }
                 }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Color(nsColor: .textBackgroundColor)))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
-                .frame(maxWidth: 260)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(RoundedRectangle(cornerRadius: 7).fill(Color(nsColor: .textBackgroundColor)))
+                .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(Color.secondary.opacity(0.25)))
+                .frame(maxWidth: 340)
 
                 Picker("Stream", selection: $streamFilter) {
                     ForEach(LogStreamFilter.allCases) { filter in
@@ -127,43 +165,74 @@ struct ServiceLogsTabView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .controlSize(.small)
-                .frame(maxWidth: 190)
+                .controlSize(typo.secondaryControlSize)
+                .frame(maxWidth: 220)
 
                 Text("\(cachedFilteredLines.count) / \(allLogs.count) lines")
-                    .font(.system(.caption2, design: .monospaced))
+                    .font(typo.monoSecondary)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
 
                 Spacer()
+
+                HStack(spacing: 4) {
+                    Button {
+                        TypographyPreferences.decreaseLogFont()
+                    } label: {
+                        Text("A-")
+                            .font(typo.secondaryMedium)
+                            .frame(minWidth: 24, minHeight: 22)
+                    }
+                    .controlSize(typo.secondaryControlSize)
+                    .help("Decrease log font size (⌥⌘-)")
+                    .accessibilityLabel("Decrease log font size")
+
+                    Text("\(Int(round(typo.effectiveLogFontSize)))pt")
+                        .font(typo.monoSecondary)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 36, alignment: .center)
+
+                    Button {
+                        TypographyPreferences.increaseLogFont()
+                    } label: {
+                        Text("A+")
+                            .font(typo.secondaryMedium)
+                            .frame(minWidth: 24, minHeight: 22)
+                    }
+                    .controlSize(typo.secondaryControlSize)
+                    .help("Increase log font size (⌥⌘+)")
+                    .accessibilityLabel("Increase log font size")
+                }
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 10) {
                 Toggle("Pause auto-scroll", isOn: $pauseAutoScroll)
                     .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    .font(.caption2)
+                    .font(typo.secondary)
+                    .controlSize(typo.secondaryControlSize)
 
                 Spacer()
 
                 Button("Copy Filtered") {
                     copyLines(cachedFilteredLines, label: "filtered log lines")
                 }
-                .controlSize(.mini)
+                .controlSize(typo.secondaryControlSize)
                 .disabled(cachedFilteredLines.isEmpty)
 
                 Button("Copy All") {
                     copyLines(allLogs, label: "log lines")
                 }
-                .controlSize(.mini)
+                .controlSize(typo.secondaryControlSize)
                 .disabled(allLogs.isEmpty)
 
                 Button("Clear") {
                     appState.clearLocalLogs(serviceId: serviceId)
                 }
-                .controlSize(.mini)
+                .controlSize(typo.secondaryControlSize)
+                .keyboardShortcut("k", modifiers: .command)
                 .disabled(allLogs.isEmpty)
-                .help("Clears all locally buffered log lines for this service")
+                .help("Clears all locally buffered log lines for this service (⌘K)")
             }
         }
     }
@@ -188,7 +257,7 @@ struct ServiceLogsTabView: View {
                 if line.entry.stream != .stderr { return false }
             }
             if !needle.isEmpty {
-                return line.entry.text.lowercased().contains(needle)
+                return line.displayText.lowercased().contains(needle)
             }
             return true
         }
@@ -206,17 +275,9 @@ struct ServiceLogsTabView: View {
     }
 
     private func copyLines(_ lines: [IdentifiedLogLine], label: String) {
-        let text = lines.map(\.entry.text).joined(separator: "\n")
+        let text = lines.map(\.displayText).joined(separator: "\n")
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         appState.showToast("Copied \(lines.count) \(label)")
-    }
-
-    private func shortTime(_ iso: String) -> String {
-        if let tRange = iso.range(of: "T") {
-            let afterT = iso[tRange.upperBound...]
-            return String(afterT.prefix(8))
-        }
-        return iso
     }
 }

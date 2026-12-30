@@ -147,8 +147,9 @@ public struct ShellEnv: Sendable, Equatable {
         return candidate
     }
 
-    /// Resolves a bare executable name against `self.path`, or validates an explicit absolute/relative path.
-    public func resolveExecutable(_ name: String) -> String? {
+    /// Resolves a bare executable name against `pathOverride` (strictly, even when `""`) or `self.path`,
+    /// or validates an explicit absolute/relative path.
+    public func resolveExecutable(_ name: String, pathOverride: String? = nil) -> String? {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -165,7 +166,8 @@ public struct ShellEnv: Sendable, Equatable {
             return expanded
         }
 
-        for component in path.split(separator: ":", omittingEmptySubsequences: true) {
+        let searchPath = pathOverride ?? path
+        for component in searchPath.split(separator: ":", omittingEmptySubsequences: true) {
             let dir = String(component)
             let candidate: String
             if dir.hasSuffix("/") {

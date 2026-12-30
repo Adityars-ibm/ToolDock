@@ -336,6 +336,122 @@ final class ValidationTests {
         #expect(olIssues.contains { $0.field == "spec.executablePath" })
     }
 
+    @Test("CommandSpec envFile backward compatibility, omit-on-nil encoding, and zero decode I/O")
+    func commandSpecEnvFileCodableCompatibility() throws {
+        // Legacy JSON without envFile decodes cleanly with envFile == nil.
+        let legacyJSON = """
+        {
+          "shellCommand": "npm run dev",
+          "executable": null,
+          "args": [],
+          "cwd": "~/app",
+          "env": {"PORT": "3000"}
+        }
+        """
+        let legacy = try JSONDecoder().decode(CommandSpec.self, from: Data(legacyJSON.utf8))
+        #expect(legacy.envFile == nil)
+        #expect(legacy.trimmedEnvFile == nil)
+        #expect(legacy.hasEnvFile == false)
+        #expect(legacy.env == ["PORT": "3000"])
+
+        // encodeIfPresent omits envFile when nil.
+        let encodedNil = try JSONEncoder().encode(legacy)
+        let objNil = try JSONSerialization.jsonObject(with: encodedNil) as? [String: Any]
+        #expect(objNil?.keys.contains("envFile") == false)
+
+        // Decoding a non-existent envFile performs zero filesystem I/O.
+        let missingPath = tempDir.appendingPathComponent("does-not-exist-\(UUID().uuidString).env").path
+        let linkedJSON = """
+        {
+          "shellCommand": "npm run dev",
+          "executable": null,
+          "args": [],
+          "cwd": "\(tempDir.path)",
+          "env": {},
+          "envFile": "  \(missingPath)  "
+        }
+        """
+        let linked = try JSONDecoder().decode(CommandSpec.self, from: Data(linkedJSON.utf8))
+        #expect(linked.envFile == "  \(missingPath)  ")
+        #expect(linked.trimmedEnvFile == missingPath)
+        #expect(linked.hasEnvFile == true)
+
+        let encodedLinked = try JSONEncoder().encode(linked)
+        let objLinked = try JSONSerialization.jsonObject(with: encodedLinked) as? [String: Any]
+        #expect(objLinked?["envFile"] as? String == "  \(missingPath)  ")
+    }
+
+    @Test("Validates env/envFile mutual exclusion, whitespace/NUL envFile, and secret-free invalid inline keys")
+    func commandSpecEnvValidation() {
+        // Mutual exclusion between env and envFile.
+        let both = ServiceDefinition(
+            id: "both-env",
+            name: "Both Env",
+            type: .command,
+            spec: .command(CommandSpec(
+                shellCommand: "echo hi",
+                cwd: "/tmp",
+                env: ["PORT": "3000"],
+                envFile: ".env"
+            ))
+        )
+        let bothIssues = ToolDockValidator.validateService(both, checkWorkingDirectoryExists: false)
+        #expect(bothIssues.contains { $0.field == "spec" && $0.message.contains("mutually exclusive") })
+
+        // Whitespace-only envFile rejected.
+        let whitespaceEnvFile = ServiceDefinition(
+            id: "ws-env-file",
+            name: "WS Env File",
+            type: .command,
+            spec: .command(CommandSpec(
+                shellCommand: "echo hi",
+                cwd: "/tmp",
+                envFile: "   \t  "
+            ))
+        )
+        let wsIssues = ToolDockValidator.validateService(whitespaceEnvFile, checkWorkingDirectoryExists: false)
+        #expect(wsIssues.contains { $0.field == "spec.envFile" && $0.message.contains("must not be empty") })
+
+        // NUL byte in envFile rejected.
+        let nulEnvFile = ServiceDefinition(
+            id: "nul-env-file",
+            name: "NUL Env File",
+            type: .command,
+            spec: .command(CommandSpec(
+                shellCommand: "echo hi",
+                cwd: "/tmp",
+                envFile: ".env\0bad"
+            ))
+        )
+        let nulFileIssues = ToolDockValidator.validateService(nulEnvFile, checkWorkingDirectoryExists: false)
+        #expect(nulFileIssues.contains { $0.field == "spec.envFile" && $0.message.contains("NUL") })
+
+        // Synthetic dummy test fixture only (not a real credential).
+        let dummySecret = ["sk", "fake", "val", "123456"].joined(separator: "-") // ggignore
+        let invalidKeyWithEquals = "API_TOKEN=\(dummySecret)" // ggignore
+        let badInline = ServiceDefinition(
+            id: "bad-inline",
+            name: "Bad Inline",
+            type: .command,
+            spec: .command(CommandSpec(
+                shellCommand: "echo hi",
+                cwd: "/tmp",
+                env: [
+                    "A_VALID": "ok",
+                    invalidKeyWithEquals: "x",
+                    "Z_NUL_VAL": "abc\0def"
+                ]
+            ))
+        )
+        let inlineIssues = ToolDockValidator.validateService(badInline, checkWorkingDirectoryExists: false)
+        #expect(inlineIssues.contains { $0.field == "spec.env" && $0.message.contains("#1") })
+        #expect(inlineIssues.contains { $0.field == "spec.env" && $0.message.contains("#3") && $0.message.contains("NUL") })
+        for issue in inlineIssues {
+            #expect(!issue.message.contains(dummySecret))
+            #expect(!issue.message.contains(invalidKeyWithEquals))
+        }
+    }
+
     // MARK: - IPC Protocol & Framing
 
     @Test("IPC contract defines 21 RPCs, 4 events, 8 error codes, and exact wire envelopes")
@@ -659,5 +775,46 @@ final class ValidationTests {
         #expect(received[0].eventName == .podmanMachineStateChanged)
 
         await serverTask.value
+    }
+
+    @Test("WidgetSnapshot orders running/transitional first, then error, then autoStart stopped, then manual stopped")
+    func widgetSortingPriority() {
+        let snapshot = WidgetSnapshot(
+            services: [
+                WidgetServiceEntry(id: "m1", name: "Alpha Manual", type: .command, status: .stopped, autoStart: false),
+                WidgetServiceEntry(id: "a1", name: "Beta Auto", type: .command, status: .stopped, autoStart: true),
+                WidgetServiceEntry(id: "e1", name: "Gamma Err", type: .command, status: .error, autoStart: false),
+                WidgetServiceEntry(id: "s1", name: "Delta Starting", type: .podman, status: .starting, autoStart: false),
+                WidgetServiceEntry(id: "r1", name: "Alpha Running", type: .ollama, status: .running, autoStart: false)
+            ]
+        )
+        let ids = snapshot.sortedServicesForWidget().map(\.id)
+        #expect(ids == ["r1", "s1", "e1", "a1", "m1"])
+    }
+
+    @Test("IPCSocketConnection.lines terminates and closes cleanly on Task cancellation")
+    func streamCancellationClosesCleanly() async throws {
+        var fds: [Int32] = [0, 0]
+        #expect(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+        let serverFD = fds[0]
+        defer { _ = Darwin.close(serverFD) }
+
+        let connection = IPCSocketConnection(fd: fds[1])
+        let task = Task {
+            for try await _ in connection.lines() {}
+        }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        task.cancel()
+        _ = await task.result
+
+        // Writing to peer after reader closes should not hang; connection is closed.
+        let sendError: Error?
+        do {
+            try connection.send(try IPCEnvelope.event(name: .podmanMachineStateChanged, payload: PodmanMachineStatePayload(state: .stopped)))
+            sendError = nil
+        } catch {
+            sendError = error
+        }
+        #expect(sendError != nil)
     }
 }

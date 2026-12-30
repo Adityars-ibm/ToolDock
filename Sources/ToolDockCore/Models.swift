@@ -101,6 +101,7 @@ public struct CommandSpec: Codable, Sendable, Equatable {
     public var args: [String]
     public var cwd: String
     public var env: [String: String]
+    public var envFile: String?
 
     public var isShellMode: Bool {
         shellCommand != nil
@@ -110,18 +111,30 @@ public struct CommandSpec: Codable, Sendable, Equatable {
         executable != nil
     }
 
+    public var trimmedEnvFile: String? {
+        guard let envFile else { return nil }
+        let trimmed = envFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public var hasEnvFile: Bool {
+        trimmedEnvFile != nil
+    }
+
     public init(
         shellCommand: String? = nil,
         executable: String? = nil,
         args: [String] = [],
         cwd: String = "",
-        env: [String: String] = [:]
+        env: [String: String] = [:],
+        envFile: String? = nil
     ) {
         self.shellCommand = shellCommand
         self.executable = executable
         self.args = args
         self.cwd = cwd
         self.env = env
+        self.envFile = envFile
     }
 
     enum CodingKeys: String, CodingKey {
@@ -130,6 +143,7 @@ public struct CommandSpec: Codable, Sendable, Equatable {
         case args
         case cwd
         case env
+        case envFile
     }
 
     public init(from decoder: Decoder) throws {
@@ -139,6 +153,7 @@ public struct CommandSpec: Codable, Sendable, Equatable {
         self.args = try container.decodeIfPresent([String].self, forKey: .args) ?? []
         self.cwd = try container.decodeIfPresent(String.self, forKey: .cwd) ?? ""
         self.env = try container.decodeIfPresent([String: String].self, forKey: .env) ?? [:]
+        self.envFile = try container.decodeIfPresent(String.self, forKey: .envFile)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -148,6 +163,7 @@ public struct CommandSpec: Codable, Sendable, Equatable {
         try container.encode(args, forKey: .args)
         try container.encode(cwd, forKey: .cwd)
         try container.encode(env, forKey: .env)
+        try container.encodeIfPresent(envFile, forKey: .envFile)
     }
 }
 
@@ -665,16 +681,26 @@ public struct WidgetSnapshot: Codable, Sendable, Equatable {
         podmanMachineState.isTransitional || services.contains { $0.status.isTransitional }
     }
 
-    /// Orders services for the Desktop Widget: running first, then autoStart, then alphabetical by name.
+    /// Orders services for the Desktop Widget:
+    /// active/in-flight first, then error, then autoStart stopped, then manual stopped,
+    /// tie-broken alphabetically by name then id.
     public func sortedServicesForWidget() -> [WidgetServiceEntry] {
-        services.sorted { lhs, rhs in
-            let lhsRunning = lhs.status == .running
-            let rhsRunning = rhs.status == .running
-            if lhsRunning != rhsRunning {
-                return lhsRunning
+        func priorityTier(for entry: WidgetServiceEntry) -> Int {
+            switch entry.status {
+            case .running, .starting, .stopping:
+                return 0
+            case .error:
+                return 1
+            case .stopped:
+                return entry.autoStart ? 2 : 3
             }
-            if lhs.autoStart != rhs.autoStart {
-                return lhs.autoStart
+        }
+
+        return services.sorted { lhs, rhs in
+            let lhsTier = priorityTier(for: lhs)
+            let rhsTier = priorityTier(for: rhs)
+            if lhsTier != rhsTier {
+                return lhsTier < rhsTier
             }
             let cmp = lhs.name.localizedCaseInsensitiveCompare(rhs.name)
             if cmp != .orderedSame {

@@ -181,4 +181,208 @@ struct CommandAdapterTests {
         #expect(Darwin.kill(parentPID, 0) != 0)
         #expect(Darwin.kill(childPID, 0) != 0)
     }
+
+    @Test("Loads linked .env file fresh on every start")
+    func linkedEnvFileReloadedEachStart() async throws {
+        let cwd = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cwd) }
+
+        let envURL = cwd.appendingPathComponent(".env")
+        try Data("GREETING=first-run\n".utf8).write(to: envURL)
+
+        let buffer = LogRingBuffer(serviceId: "dotenv-fresh")
+        let adapter = CommandAdapter(
+            shellEnv: ShellEnv(path: "/usr/bin:/bin"),
+            logBufferProvider: { _ in buffer },
+            onStateChange: { _ in },
+            onRuntimeRecordChange: { _, _ in }
+        )
+
+        let service = ServiceDefinition(
+            id: "dotenv-fresh",
+            name: "DotEnvFresh",
+            type: .command,
+            spec: .command(CommandSpec(
+                shellCommand: #"echo "VAL=$GREETING""#,
+                cwd: cwd.path,
+                envFile: ".env"
+            ))
+        )
+
+        _ = try await adapter.start(service: service)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+
+        let firstLines = await buffer.snapshot().filter { $0.stream == .stdout }.map(\.text)
+        #expect(firstLines.contains("VAL=first-run"))
+
+        try Data("GREETING=second-run\n".utf8).write(to: envURL)
+        _ = try await adapter.start(service: service)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+
+        let secondLines = await buffer.snapshot().filter { $0.stream == .stdout }.map(\.text)
+        #expect(secondLines.contains("VAL=second-run"))
+    }
+
+    @Test("Missing or malformed linked .env aborts start with secret-safe error state")
+    func missingOrMalformedEnvFileAbortsStart() async throws {
+        let cwd = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cwd) }
+
+        let adapter = CommandAdapter(
+            shellEnv: ShellEnv(path: "/usr/bin:/bin"),
+            logBufferProvider: { LogRingBuffer(serviceId: $0) },
+            onStateChange: { _ in },
+            onRuntimeRecordChange: { _, _ in }
+        )
+
+        // Missing file
+        let missingSvc = ServiceDefinition(
+            id: "missing-env",
+            name: "MissingEnv",
+            type: .command,
+            spec: .command(CommandSpec(shellCommand: "echo hi", cwd: cwd.path, envFile: ".env.missing"))
+        )
+        do {
+            _ = try await adapter.start(service: missingSvc)
+            Issue.record("Expected ERR_VALIDATION for missing .env")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .validation)
+        }
+        let missingState = await adapter.inspect(service: missingSvc)
+        #expect(missingState.status == .error)
+        #expect(missingState.errorMessage?.contains(".env.missing") == true)
+
+        // Malformed file with synthetic dummy secret (not a real credential).
+        let dummySecret = ["tok", "fake", "cmd", "0002"].joined(separator: "-") // ggignore
+        let badURL = cwd.appendingPathComponent(".env.bad")
+        try Data("SECRET=\"\(dummySecret)\n".utf8).write(to: badURL)
+
+        let badSvc = ServiceDefinition(
+            id: "bad-env",
+            name: "BadEnv",
+            type: .command,
+            spec: .command(CommandSpec(shellCommand: "echo hi", cwd: cwd.path, envFile: ".env.bad"))
+        )
+        do {
+            _ = try await adapter.start(service: badSvc)
+            Issue.record("Expected ERR_VALIDATION for malformed .env")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .validation)
+            #expect(!error.message.contains(dummySecret))
+        }
+        let badState = await adapter.inspect(service: badSvc)
+        #expect(badState.status == .error)
+        #expect(badState.errorMessage?.contains(dummySecret) == false)
+    }
+
+    @Test("Rejects hand-edited mutual exclusion and whitespace-only envFile on start")
+    func rejectsMutualExclusionAndWhitespaceEnvFile() async throws {
+        let cwd = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cwd) }
+
+        let envURL = cwd.appendingPathComponent(".env")
+        try Data("A=1\n".utf8).write(to: envURL)
+
+        let adapter = CommandAdapter(
+            shellEnv: ShellEnv(path: "/usr/bin:/bin"),
+            logBufferProvider: { LogRingBuffer(serviceId: $0) },
+            onStateChange: { _ in },
+            onRuntimeRecordChange: { _, _ in }
+        )
+
+        let bothSvc = ServiceDefinition(
+            id: "both-env",
+            name: "BothEnv",
+            type: .command,
+            spec: .command(CommandSpec(
+                shellCommand: "echo hi",
+                cwd: cwd.path,
+                env: ["INLINE": "1"],
+                envFile: ".env"
+            ))
+        )
+        do {
+            _ = try await adapter.start(service: bothSvc)
+            Issue.record("Expected ERR_VALIDATION for env + envFile")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .validation)
+        }
+        #expect(await adapter.inspect(service: bothSvc).status == .error)
+
+        let wsSvc = ServiceDefinition(
+            id: "ws-env",
+            name: "WsEnv",
+            type: .command,
+            spec: .command(CommandSpec(
+                shellCommand: "echo hi",
+                cwd: cwd.path,
+                envFile: "   \t  "
+            ))
+        )
+        do {
+            _ = try await adapter.start(service: wsSvc)
+            Issue.record("Expected ERR_VALIDATION for whitespace envFile")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .validation)
+        }
+        #expect(await adapter.inspect(service: wsSvc).status == .error)
+    }
+
+    @Test("Structured mode resolves executable against custom PATH override and fails bare lookup on empty PATH")
+    func structuredModePathOverride() async throws {
+        let cwd = try makeTempDir()
+        let customBin = cwd.appendingPathComponent("custom-bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: customBin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: cwd) }
+
+        let toolURL = customBin.appendingPathComponent("custom-hello")
+        try Data("#!/bin/sh\necho \"hello-from-override\"\n".utf8).write(to: toolURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: toolURL.path)
+
+        let buffer = LogRingBuffer(serviceId: "path-ovr")
+        let adapter = CommandAdapter(
+            shellEnv: ShellEnv(path: "/usr/bin:/bin"),
+            logBufferProvider: { _ in buffer },
+            onStateChange: { _ in },
+            onRuntimeRecordChange: { _, _ in }
+        )
+
+        // Custom PATH via inline env resolves bare executable not in shellEnv.path.
+        let inlinePathSvc = ServiceDefinition(
+            id: "path-ovr",
+            name: "PathOvr",
+            type: .command,
+            spec: .command(CommandSpec(
+                executable: "custom-hello",
+                cwd: cwd.path,
+                env: ["PATH": customBin.path]
+            ))
+        )
+        _ = try await adapter.start(service: inlinePathSvc)
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let lines = await buffer.snapshot().filter { $0.stream == .stdout }.map(\.text)
+        #expect(lines.contains("hello-from-override"))
+
+        // Explicit empty PATH fails bare executable lookup even for /bin/echo.
+        let emptyPathSvc = ServiceDefinition(
+            id: "empty-path",
+            name: "EmptyPath",
+            type: .command,
+            spec: .command(CommandSpec(
+                executable: "echo",
+                args: ["nope"],
+                cwd: cwd.path,
+                env: ["PATH": ""]
+            ))
+        )
+        do {
+            _ = try await adapter.start(service: emptyPathSvc)
+            Issue.record("Expected ERR_ADAPTER_UNAVAILABLE for empty PATH")
+        } catch let error as IPCErrorPayload {
+            #expect(error.code == .adapterUnavailable)
+            #expect(error.message.contains("Executable not found in PATH: echo"))
+            #expect(error.message.contains("PATH"))
+        }
+        #expect(await adapter.inspect(service: emptyPathSvc).status == .error)
+    }
 }

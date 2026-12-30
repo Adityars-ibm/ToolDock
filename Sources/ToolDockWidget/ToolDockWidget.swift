@@ -8,6 +8,7 @@ struct ToolDockWidgetEntry: TimelineEntry {
     let date: Date
     let snapshot: WidgetSnapshot?
     let loadError: String?
+    let isDaemonOnline: Bool
 
     var sortedServices: [WidgetServiceEntry] {
         snapshot?.sortedServicesForWidget() ?? []
@@ -54,12 +55,18 @@ struct ToolDockTimelineProvider: TimelineProvider {
                     WidgetServiceEntry(id: "postgres-dev", name: "Dev Postgres", type: .podman, status: .stopped, autoStart: false, external: false, port: 5432)
                 ]
             ),
-            loadError: nil
+            loadError: nil,
+            isDaemonOnline: true
         )
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ToolDockWidgetEntry) -> Void) {
-        completion(loadEntry())
+        let entry = loadEntry()
+        if context.isPreview && ((entry.snapshot?.services.isEmpty ?? true) || entry.loadError != nil) {
+            completion(placeholder(in: context))
+        } else {
+            completion(entry)
+        }
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ToolDockWidgetEntry>) -> Void) {
@@ -75,14 +82,15 @@ struct ToolDockTimelineProvider: TimelineProvider {
     private func loadEntry() -> ToolDockWidgetEntry {
         do {
             let paths = try ToolDockPaths.live()
+            let daemonOnline = IPCSocketClient.probe(socketPath: paths.socketPath, timeout: 0.2)
             guard FileManager.default.fileExists(atPath: paths.widgetSnapshotFile.path) else {
-                return ToolDockWidgetEntry(date: Date(), snapshot: nil, loadError: nil)
+                return ToolDockWidgetEntry(date: Date(), snapshot: nil, loadError: nil, isDaemonOnline: daemonOnline)
             }
             let data = try Data(contentsOf: paths.widgetSnapshotFile)
             let snapshot = try JSONDecoder().decode(WidgetSnapshot.self, from: data)
-            return ToolDockWidgetEntry(date: Date(), snapshot: snapshot, loadError: nil)
+            return ToolDockWidgetEntry(date: Date(), snapshot: snapshot, loadError: nil, isDaemonOnline: daemonOnline)
         } catch {
-            return ToolDockWidgetEntry(date: Date(), snapshot: nil, loadError: error.localizedDescription)
+            return ToolDockWidgetEntry(date: Date(), snapshot: nil, loadError: error.localizedDescription, isDaemonOnline: false)
         }
     }
 }
@@ -117,7 +125,7 @@ struct ToolDockWidgetView: View {
             } else {
                 LazyVGrid(columns: columns, spacing: 8) {
                     ForEach(entry.displayedServices, id: \.id) { service in
-                        ServiceTileView(service: service)
+                        ServiceTileView(service: service, isDaemonOnline: entry.isDaemonOnline)
                     }
                 }
             }
@@ -151,9 +159,16 @@ struct ToolDockWidgetView: View {
 
             Spacer(minLength: 4)
 
-            if entry.hasPodmanServices, let vmState = entry.snapshot?.podmanMachineState {
+            if !entry.isDaemonOnline {
+                Text("Offline")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(Color.orange.opacity(0.18)))
+                    .foregroundStyle(.orange)
+            } else if entry.hasPodmanServices, let vmState = entry.snapshot?.podmanMachineState {
                 Text("VM: \(vmState.rawValue)")
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .font(.system(.caption2, design: .monospaced).weight(.medium))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Capsule().fill(Color.secondary.opacity(0.14)))
@@ -174,11 +189,12 @@ struct ToolDockWidgetView: View {
 
 private struct ServiceTileView: View {
     let service: WidgetServiceEntry
+    let isDaemonOnline: Bool
 
     private var isRunning: Bool { service.status == .running }
     private var isTransitional: Bool { service.status.isTransitional }
     private var isError: Bool { service.status == .error }
-    private var isDisabled: Bool { service.external || isTransitional }
+    private var isDisabled: Bool { service.external || isTransitional || !isDaemonOnline }
 
     private var dotColor: Color {
         switch service.status {
@@ -205,6 +221,13 @@ private struct ServiceTileView: View {
         return Color.secondary.opacity(0.22)
     }
 
+    private var statusLabelColor: Color {
+        if !isDaemonOnline { return .secondary }
+        if isRunning { return .green }
+        if isError { return .red }
+        return .secondary
+    }
+
     var body: some View {
         Button(intent: ToggleServiceIntent(serviceId: service.id, shouldStart: !isRunning)) {
             VStack(alignment: .leading, spacing: 6) {
@@ -214,7 +237,7 @@ private struct ServiceTileView: View {
                         .frame(width: 7, height: 7)
                     Spacer(minLength: 2)
                     Text(service.port.map { ":\($0)" } ?? "bg")
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
@@ -224,9 +247,9 @@ private struct ServiceTileView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text(statusText)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundStyle(isRunning ? .green : (isError ? .red : .secondary))
+                    Text(isDaemonOnline ? statusText : "Offline")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(statusLabelColor)
                         .lineLimit(1)
                 }
             }
@@ -234,16 +257,17 @@ private struct ServiceTileView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(isRunning ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.06))
+                    .fill(isRunning && isDaemonOnline ? Color.accentColor.opacity(0.10) : Color.secondary.opacity(0.06))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 10, style: .continuous)
                     .strokeBorder(borderColor, lineWidth: 1)
             )
-            .opacity(service.external ? 0.8 : 1.0)
+            .opacity((service.external || !isDaemonOnline) ? 0.72 : 1.0)
         }
         .buttonStyle(.plain)
         .disabled(isDisabled)
+        .accessibilityLabel("\(service.name), \(isDaemonOnline ? statusText : "Daemon offline")")
     }
 }
 

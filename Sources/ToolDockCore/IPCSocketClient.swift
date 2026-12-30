@@ -176,17 +176,24 @@ public final class IPCSocketConnection: @unchecked Sendable {
     public func lines() -> AsyncThrowingStream<IPCEnvelope, Error> {
         let maxBytes = self.maxFrameBytes
         return AsyncThrowingStream { continuation in
+            continuation.onTermination = { [weak self] _ in
+                self?.close()
+            }
             let queue = DispatchQueue(label: "com.tooldock.ipc.socket.reader.\(UUID().uuidString)")
             queue.async { [weak self] in
                 var buffer = Data()
                 var chunk = [UInt8](repeating: 0, count: 16_384)
 
                 while true {
-                    guard let self else {
+                    // Borrow `self` only briefly to read the FD so an idle blocking `Darwin.read`
+                    // never keeps `IPCSocketConnection` alive if all external references are dropped.
+                    let socketFD: Int32
+                    if let connection = self {
+                        socketFD = connection.currentFD()
+                    } else {
                         continuation.finish()
                         return
                     }
-                    let socketFD = self.currentFD()
                     guard socketFD >= 0 else {
                         continuation.finish()
                         return
@@ -210,7 +217,7 @@ public final class IPCSocketConnection: @unchecked Sendable {
                             if trimmed.isEmpty { continue }
 
                             if trimmed.count > maxBytes {
-                                self.close()
+                                self?.close()
                                 continuation.finish(throwing: IPCSocketError.frameTooLarge(
                                     actualBytes: trimmed.count,
                                     maxBytes: maxBytes
@@ -228,7 +235,7 @@ public final class IPCSocketConnection: @unchecked Sendable {
                         }
 
                         if buffer.count > maxBytes {
-                            self.close()
+                            self?.close()
                             continuation.finish(throwing: IPCSocketError.frameTooLarge(
                                 actualBytes: buffer.count,
                                 maxBytes: maxBytes
@@ -241,7 +248,7 @@ public final class IPCSocketConnection: @unchecked Sendable {
                     } else {
                         let err = errno
                         if err == EINTR { continue }
-                        if self.currentFD() < 0 {
+                        if (self?.currentFD() ?? -1) < 0 {
                             continuation.finish()
                             return
                         }

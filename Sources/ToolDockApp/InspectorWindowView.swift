@@ -4,77 +4,136 @@ import ToolDockCore
 
 struct InspectorWindowView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.desktopTypography) private var typo
+    @State private var selectedServiceId: String?
+
+    private var activeService: ServiceDefinition? {
+        if let selectedServiceId, let match = appState.services.first(where: { $0.id == selectedServiceId }) {
+            return match
+        }
+        return appState.services.first
+    }
 
     var body: some View {
         NavigationSplitView {
-            List(appState.services, id: \.id, selection: $appState.selectedServiceId) { service in
+            List(appState.services, id: \.id, selection: $selectedServiceId) { service in
                 let st = appState.state(for: service.id)
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Circle()
                         .fill(ServiceStatusStyle.color(st.status))
-                        .frame(width: 8, height: 8)
-                    VStack(alignment: .leading, spacing: 1) {
+                        .frame(width: 9, height: 9)
+                        .accessibilityLabel(st.status.rawValue.capitalized)
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(service.name)
-                            .font(.subheadline.weight(.medium))
+                            .font(typo.rowTitle)
                             .lineLimit(1)
-                        Text(service.type.rawValue)
-                            .font(.caption2)
+                        Text("\(service.type.rawValue) · \(st.status.rawValue.capitalized)")
+                            .font(typo.secondary)
                             .foregroundStyle(.secondary)
                     }
                 }
+                .padding(.vertical, 3)
                 .tag(service.id)
             }
-            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 240)
+            .navigationSplitViewColumnWidth(min: 230, ideal: 270, max: 360)
             .safeAreaInset(edge: .bottom) {
                 HStack {
                     Button {
-                        appState.openAddSheet()
+                        appState.openAddSheet(inInspector: true)
                     } label: {
                         Label("Add Tool", systemImage: "plus")
-                            .font(.caption)
+                            .font(typo.bodyMedium)
                     }
                     .buttonStyle(.borderless)
                     Spacer()
                 }
-                .padding(10)
+                .padding(12)
             }
         } detail: {
-            if let service = appState.selectedService {
-                ServiceDetailView(service: service, state: appState.state(for: service.id))
-            } else {
-                ServiceDetailEmptyStateView(hasServices: !appState.services.isEmpty) {
-                    appState.openAddSheet()
+            VStack(spacing: 0) {
+                if !appState.isConnectedToDaemon || appState.daemonStatusMessage != nil {
+                    DesktopDaemonBanner(message: appState.daemonStatusMessage ?? "Connecting to tooldockd…") {
+                        Task { await appState.refreshServices() }
+                    }
+                    Divider()
+                }
+
+                if let errorBanner = appState.errorBanner {
+                    DesktopErrorBanner(message: errorBanner) {
+                        appState.errorBanner = nil
+                    }
+                    Divider()
+                }
+
+                if let service = activeService {
+                    ServiceDetailView(service: service, state: appState.state(for: service.id), inInspector: true)
+                } else {
+                    ServiceDetailEmptyStateView(hasServices: !appState.services.isEmpty) {
+                        appState.openAddSheet(inInspector: true)
+                    }
                 }
             }
+            .overlay(alignment: .bottomTrailing) {
+                DesktopToastOverlay(message: appState.toastMessage)
+            }
         }
-        .sheet(isPresented: $appState.showOnboardingSheet) {
+        .desktopTypographyRoot()
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    appState.openAddSheet(inInspector: true)
+                } label: {
+                    Label("Add Tool", systemImage: "plus")
+                }
+                .help("Onboard a new local service")
+
+                Button {
+                    Task { await appState.refreshServices() }
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .help("Refresh service status from tooldockd")
+
+                TextSizeToolbarMenu()
+            }
+        }
+        .sheet(isPresented: $appState.inspectorOnboardingSheetPresented) {
             OnboardingSheetView(editingService: appState.editingService)
                 .environmentObject(appState)
         }
         .onAppear {
             appState.start()
+            if selectedServiceId == nil {
+                selectedServiceId = appState.inspectorTargetServiceId ?? appState.selectedServiceId ?? appState.services.first?.id
+            }
+        }
+        .onChange(of: appState.inspectorTargetServiceId) { _, target in
+            if let target {
+                selectedServiceId = target
+            }
         }
     }
 }
 
 struct ServiceDetailEmptyStateView: View {
+    @Environment(\.desktopTypography) private var typo
     let hasServices: Bool
     let onAddTool: () -> Void
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 14) {
             Image(systemName: "server.rack")
-                .font(.system(size: 36))
+                .font(typo.emptyIcon)
                 .foregroundStyle(.secondary)
             Text(hasServices ? "Select a service to inspect" : "No local services configured yet")
-                .font(.headline)
+                .font(typo.title)
             Text(hasServices
                  ? "Choose a service from the sidebar to view live logs, loaded Ollama models, or edit its configuration."
                  : "Add a local command, Podman container, or Ollama server to manage it from ToolDock.")
-                .font(.caption)
+                .font(typo.body)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 340)
+                .frame(maxWidth: 440)
             if !hasServices {
                 Button {
                     onAddTool()
@@ -82,9 +141,10 @@ struct ServiceDetailEmptyStateView: View {
                     Label("Add Tool", systemImage: "plus")
                 }
                 .buttonStyle(.borderedProminent)
+                .controlSize(typo.primaryControlSize)
             }
         }
-        .padding(24)
+        .padding(32)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
